@@ -199,6 +199,13 @@ async function main() {
   const events = async role => readFile(path.join(base, `${role}.events`), 'utf8').catch(() => '');
   let configId = 0;
   const configureB = options => writeFile(path.join(base, 'B.config'), JSON.stringify({ id: ++configId, ...options }));
+  // BREAKER1: the loops below repeat failing calls on tab 501 on purpose; a successful read of that tab after each
+  // ends the repeat block they would otherwise build (src/repeat-breaker.js release a).
+  const released = async (b) => {
+    await configureB({});
+    const read = await b.call('read_page', { tab: 501 });
+    assert.notEqual(read.isError, true, body(read));
+  };
   async function connect(role) {
     const transport = new StdioClientTransport({ command: process.execPath, args: [self, '--worker', role], env, stderr: 'pipe' });
     let stderr = '';
@@ -212,7 +219,7 @@ async function main() {
   try {
     const a = await connect('A'), b = await connect('B');
     assert.notEqual(a.transport.pid, b.transport.pid);
-    assert.notEqual((await a.call('task_plan', { task: 'Fixture long plan' })).isError, true);
+    assert.notEqual((await a.call('task_plan', { task: 'Fixture long plan', return_focus: 'origin' })).isError, true);
     const held = await a.call('scroll', { tab: 501, direction: 'down' });
     assert.notEqual(held.isError, true, body(held));
     assert.doesNotMatch(body(held), /整项任务持续接管中/);
@@ -332,6 +339,7 @@ async function main() {
         assert.equal(out.content.some(x => x.type === 'image'), false);
         assert.equal(await events('B'), before);
         assert.equal((await owner()).pid, a.transport.pid);
+        await released(b);
       }
     });
     await check('a capture identity change discards the image and never OCRs or caches it', async () => {
@@ -352,6 +360,7 @@ async function main() {
         const click = await b.call('click_at', { tab: 501, text_id: 't1' });
         assert.equal(click.isError, true);
         assert.match(body(click), /先 screenshot/);
+        await released(b);
       }
     });
     await check('Screen Recording and capture errors preserve refusal without region or activation fallback', async () => {
@@ -363,6 +372,7 @@ async function main() {
         assert.match(body(out), new RegExp(code));
         assert.equal(out.content.some(x => x.type === 'image'), false);
         assert.equal((await events('B')).slice(before.length), 'capturePageContent\n');
+        await released(b);
       }
     });
     await check('locked/asleep/unknown screen refuses without waking or taking input', async () => {
@@ -373,6 +383,7 @@ async function main() {
         assert.equal(out.isError, true, body(out));
         assert.equal(await events('B'), before);
         assert.equal((await owner()).pid, a.transport.pid);
+        await released(b);
       }
     });
     await check('a screen lock during capture discards the image before OCR', async () => {

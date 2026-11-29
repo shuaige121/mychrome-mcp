@@ -3388,6 +3388,11 @@ let HAND_EVENT_TYPES: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .leftMou
 func handsIdleSeconds() -> Double { HAND_EVENT_TYPES.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? 0 }
 /// STUCK1: modifier and fn key codes. Never cleared: they are held for long without repeating (existing rules).
 let MODIFIER_KEY_CODES: Set<Int> = [54, 55, 56, 58, 59, 60, 61, 62, 63]
+/// TAKE8: a hold whose tap the system disables is armed again at most this many times (each one verified); past it, or
+/// when arming again does not take, the hold is lost as before (tap_disabled).
+let TAP_REARM_MAX = 3
+/// TAKE8 r2: the two taps a hold depends on (Session.setTap / isTapOn).
+enum TapKind { case takeover, monitor }
 
 /// Test seam (dry session only, set through `_fake`): the unmodified character the layout gives per key
 /// code, or `fakeLayoutUnreadable` to make the layout data unavailable. Never set in a real session.
@@ -3542,9 +3547,9 @@ var gTakeoverTap: CFMachPort?
 /// action runs. Esc pressed twice gives control back and aborts the action.
 let takeoverCallback: CGEventTapCallBack = { _, type, event, _ in
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-        // The system stopped the tap: input got through in between. Not re-armed silently:
-        // the hold is lost, so the action stops (takeover_expired).
-        gSession?.recordTapDisabled(type)
+        // The system stopped the tap. TAKE8: armed again once (verified) and the action goes on; only a re-arm that
+        // does not take (or past TAP_REARM_MAX) loses the hold, so the action stops (takeover_expired).
+        if gSession?.rearmTaps(type) != true { gSession?.recordTapDisabled(type) }
         return Unmanaged.passUnretained(event)
     }
     gSession?.noteRunLoopService()
@@ -3585,7 +3590,8 @@ let routeCallback: CGEventTapCallBack = { _, type, event, _ in
 
 let tapCallback: CGEventTapCallBack = { _, type, event, _ in
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-        gSession?.recordMonitorDisabled(type)
+        // TAKE8: during a hold the monitor is armed again with the takeover tap (rearmTaps) and the action goes on.
+        if gSession?.rearmTaps(type) != true { gSession?.recordMonitorDisabled(type) }
         if let t = gTap { CGEvent.tapEnable(tap: t, enable: true) }
     } else {
         gSession?.observe(type, userData: event.getIntegerValueField(.eventSourceUserData))
@@ -3713,12 +3719,17 @@ final class Session {
     var veilMs: Double?
     /// When the takeover tap began dropping the user's input (epoch ms; the hold reply's `heldAt`).
     var heldAt: Double?
-    // Held pointer movement: shake-to-cancel and the 30 pt nudge.
-    let shakeCancels = false
-    var shakeDir = 0
-    var shakeTravel = 0.0
-    var shakeTimes: [Double] = []
+    // Held pointer movement: the 30 pt nudge (TAKE8: no shake detection; Esc twice is the only stop).
     var moveAccum = 0.0
+    /// TAKE8: times this hold's tap was armed again after the system disabled it (rearmTaps), and the user events the
+    /// listen-only tap saw while the hold was ours (they slipped through a disabled moment: the user's, never a stop).
+    var tapRearms = 0
+    var rearmSlipped = 0
+    /// TAKE8 r2 (Codex QA A4): a dry session's model of the two taps behind setTap / isTapOn (a real session uses
+    /// CGEvent.tapEnable / CGEvent.tapIsEnabled): the system's disable notice (`_inject`) turns one off; `_fake rearm:false`
+    /// makes enabling them again not take.
+    var fakeTapOn: [TapKind: Bool] = [.takeover: true, .monitor: true]
+    var fakeTapStuck = false
     // Liveness: the hold lasts while the action is working (an op running, or
     // requests still coming); idle longer than takeoverIdleMs → released.
     var opRunning = false
@@ -3733,6 +3744,13 @@ final class Session {
     var fakeStuckClears = false
     var fakeStuckClearKeys: Set<Int>? = nil
     var fakeKeyIdle = 100.0
+    /// FIELDFIX1 dry-run seams (`_fake`): the key codes the combined-session-state table reads as down, and the seconds since
+    /// the last keyDown in the HID-system-state and the combined-session-state tables (heldDiagnostic).
+    var fakeCombinedHeldKeys: [Int] = []
+    var fakeHidKeyDownAgo = 100.0, fakeCombinedKeyDownAgo = 100.0
+    /// FIELDFIX1: when this session last posted each key code (epoch ms; keyDown, keyUp, flagsChanged, a stale key's key-up),
+    /// on the end reply (`postedKeys`) so the bridge can say how long ago its own input last used a key that reads as held.
+    var postedKeyAt: [Int: Double] = [:]
     /// STUCK1: this session's one stale-key clearing attempt has been made.
     var stuckClearTried = false
     var abortedBy: String?
@@ -3817,7 +3835,7 @@ final class Session {
         guard monitor else { throw Halt.bad("no_input_monitor", "Input monitor is unavailable.") }
         if takeover {
             guard holding, tapFailure == nil else { throw Halt.bad("hold_ended", "The original hold is no longer healthy.") }
-            if !dry, let tap = gTakeoverTap, !CGEvent.tapIsEnabled(tap: tap) {
+            if !dry, let tap = gTakeoverTap, !CGEvent.tapIsEnabled(tap: tap), !rearmTaps(.tapDisabledByTimeout) {
                 revokeNativeState(uncertain: true); throw Halt.bad("hold_ended", "Takeover event tap is disabled.")
             }
         } else if !begun { throw Halt.bad("not_begun", "Monitored preparation requires begin.") }
@@ -3832,7 +3850,7 @@ final class Session {
             var ids = [CGDirectDisplayID](repeating: 0, count: 16), count: UInt32 = 0
             let displays = CGGetActiveDisplayList(16, &ids, &count) == .success && ids.prefix(Int(count)).contains { CGDisplayIsAsleep($0) == 0 }
             usable = state?["kCGSSessionOnConsoleKey"] as? Bool == true && state?["kCGSessionLoginDoneKey"] as? Bool == true && unlocked && displays
-            if let tap = gTap, !CGEvent.tapIsEnabled(tap: tap) { recordMonitorDisabled(.tapDisabledByTimeout) }
+            if let tap = gTap, !CGEvent.tapIsEnabled(tap: tap), !rearmTaps(.tapDisabledByTimeout) { recordMonitorDisabled(.tapDisabledByTimeout) }
         }
         if !usable { revokeNativeState(uncertain: true); throw Halt.bad("screen_state_unknown", "The interactive screen is unavailable.") }
         try checkStop(nativePolicy == "restore")
@@ -3955,6 +3973,39 @@ final class Session {
         lastRunLoopService = stamp
     }
 
+    /// TAKE8 (user 2026-11-08: take over at once; Esc twice is the only stop): the system disabled a tap while this hold is
+    /// ours (a callback that ran too long, or user input that disables taps). Arm the takeover tap and the monitor again,
+    /// once for this notice, and verify both read enabled; the hold and the action go on. Nothing waits or retries here.
+    /// False — not holding (before a hold, after its release: the old handling), Esc twice already releasing, a native
+    /// write in flight (user input may have reached Chrome in between: it stays unresolved, as before), past TAP_REARM_MAX,
+    /// or the re-arm did not take — and the caller records the lost hold exactly as before.
+    func rearmTaps(_ type: CGEventType) -> Bool {
+        guard takeover, holding, !releasePending, nativeOwner?.active == nil, tapRearms < TAP_REARM_MAX else { return false }
+        guard hasTap(.takeover) else { return false }
+        setTap(.takeover, true)
+        var armed = isTapOn(.takeover)
+        if hasTap(.monitor) {
+            setTap(.monitor, true)
+            armed = armed && isTapOn(.monitor)
+        }
+        guard armed else { return false }
+        tapRearms += 1
+        return true
+    }
+
+    /// TAKE8 r2 (Codex QA A4): the tap operations the re-arm uses, one path for both kinds of session — a real one calls
+    /// CGEvent.tapEnable / CGEvent.tapIsEnabled on gTakeoverTap / gTap; a dry one (no tap may be created) the model above.
+    func hasTap(_ k: TapKind) -> Bool { dry ? true : (k == .takeover ? gTakeoverTap : gTap) != nil }
+    func setTap(_ k: TapKind, _ on: Bool) {
+        if dry { if !on || !fakeTapStuck { fakeTapOn[k] = on }; return }
+        if let t = k == .takeover ? gTakeoverTap : gTap { CGEvent.tapEnable(tap: t, enable: on) }
+    }
+    func isTapOn(_ k: TapKind) -> Bool {
+        if dry { return fakeTapOn[k] ?? false }
+        guard let t = k == .takeover ? gTakeoverTap : gTap else { return false }
+        return CGEvent.tapIsEnabled(tap: t)
+    }
+
     func recordMonitorDisabled(_ type: CGEventType) {
         guard begun || holding || nativeOwner != nil else { return }
         revokeNativeState(uncertain: true)
@@ -3991,6 +4042,10 @@ final class Session {
         case .flagsChanged: kind = "flags"
         default: return
         }
+        // TAKE8: while the hold is ours the takeover tap drops the user's input before this listen-only tap; an event seen
+        // here slipped through a moment the system had the tap disabled (rearmTaps). It is the user's: counted, never an
+        // interruption of the action or the task.
+        if takeover && holding { rearmSlipped += 1; return }
         noteUser(kind)
     }
 
@@ -4052,37 +4107,12 @@ final class Session {
         }
     }
 
-    /// Held pointer movement (the cursor stays put): the hint nudges every 30 pt. Shaking no longer
-    /// cancels (removed 2026-10-06, owner: a frozen pointer makes people wiggle the mouse, which
-    /// gave control back in the middle of a long job); Esc twice is the one way back.
+    /// Held pointer movement (the cursor stays put): the hint nudges every 30 pt. Shaking does not cancel (removed
+    /// 2026-10-06, owner: a frozen pointer makes people wiggle the mouse; TAKE8 2026-11-08: the detection itself is gone);
+    /// Esc twice is the one way back.
     func noteMove(_ dx: Double, _ dy: Double) {
         moveAccum += hypot(dx, dy)
         if moveAccum > 30 { moveAccum = 0; veil?.nudge() }
-        guard shakeCancels, dx != 0, holding, !releasePending else { return }
-        let dir = dx > 0 ? 1 : -1
-        if shakeDir == 0 || dir == shakeDir {
-            shakeDir = dir
-            shakeTravel += abs(dx)
-            return
-        }
-        let counted = shakeTravel >= 12
-        shakeDir = dir
-        shakeTravel = abs(dx)
-        guard counted else { return }
-        let t = nowMs()
-        shakeTimes = shakeTimes.filter { t - $0 < 1000 } + [t]
-        veil?.shake(shakeTimes.count)
-        if shakeTimes.count >= 4 {
-            aborted = true
-            abortedBy = "shake"
-            releaseTakeover("shake")
-            return
-        }
-        Timer.scheduledTimer(withTimeInterval: 1.0, repeats: false) { [weak self] _ in
-            guard let s = self, s.shakeTimes.last == t else { return }
-            s.shakeTimes = []
-            s.veil?.shake(0)
-        }
     }
 
     /// ↑ (+1) / ↓ (-1) while holding: the next pace step, shown on the panel and kept for the next
@@ -4218,7 +4248,7 @@ final class Session {
     func postStaleKeyUp(_ code: Int) {
         guard let e = CGEvent(keyboardEventSource: CGEventSource(stateID: .hidSystemState), virtualKey: CGKeyCode(code), keyDown: false)
         else { return }
-        defer { lastKeyPostedAt = Date().timeIntervalSince1970 * 1000 }
+        defer { lastKeyPostedAt = Date().timeIntervalSince1970 * 1000; postedKeyAt[code] = lastKeyPostedAt }
         let state = e.getIntegerValueField(.eventSourceStateID)
         if dry {
             posted.append(["type": e.type == .keyUp ? "keyUp" : e.type == .keyDown ? "keyDown" : "other", "key": code,
@@ -4244,7 +4274,25 @@ final class Session {
             if outcome != "skipped" { held = heldInputs() }
             if outcome == "failed" { undo(); throw Halt.bad("input_stuck", "held: " + held.joined(separator: "、")) }
         }
-        if !held.isEmpty { undo(); throw Halt.bad("input_held", "held: " + held.joined(separator: "、")) }
+        if !held.isEmpty {
+            progress["heldDiag"] = heldDiagnostic()   // FIELDFIX1: why it reads held (the refusal carries progress)
+            undo(); throw Halt.bad("input_held", "held: " + held.joined(separator: "、"))
+        }
+    }
+
+    /// FIELDFIX1 (field 2026-11-24: input_held for "L" at a takeover's start, nobody at the keyboard, clean seconds later; cause
+    /// not established). What the refusal's reading was, for the bridge's row: the key codes the HID-system-state table reads as
+    /// down (at most 4) and, for each, whether the combined-session-state table (what programs posting with the default source
+    /// change) reads it down too; how many mouse buttons read down; the ms since the last keyDown in each table; when (epoch ms).
+    /// Codes and counts only; never a character.
+    func heldDiagnostic() -> [String: Any] {
+        let codes = Array(heldKeyCodesNow().prefix(4))
+        let combined = codes.map { dry ? fakeCombinedHeldKeys.contains($0) : CGEventSource.keyState(.combinedSessionState, key: CGKeyCode($0)) }
+        let ago = { (s: Double) -> Int in s.isFinite && s >= 0 ? Int(min(s, 86_400) * 1000) : -1 }
+        let hidDown = dry ? fakeHidKeyDownAgo : CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
+        let combinedDown = dry ? fakeCombinedKeyDownAgo : CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+        return ["codes": codes, "combined": combined, "buttons": dry ? 0 : hardwareHeldButtons().count,
+                "hidKeyDownAgoMs": ago(hidDown), "combinedKeyDownAgoMs": ago(combinedDown), "at": Date().timeIntervalSince1970 * 1000]
     }
 
     /// Who holds Secure Event Input (a password field, Terminal's Secure Keyboard Entry, an app
@@ -4264,7 +4312,10 @@ final class Session {
         if let holder = secureInputHolder() { throw Halt.bad("secure_input", holder) }
         // A dry run refuses held input before holding, as before; with a stale-key request (STUCK1) the check runs
         // inside the hold instead, where a real run makes it.
-        if dry, clearStuck == nil, case let held = heldInputs(), !held.isEmpty { throw Halt.bad("input_held", "held: " + held.joined(separator: "、")) }
+        if dry, clearStuck == nil, case let held = heldInputs(), !held.isEmpty {
+            progress["heldDiag"] = heldDiagnostic()   // FIELDFIX1, as checkHeldInsideHold's
+            throw Halt.bad("input_held", "held: " + held.joined(separator: "、"))
+        }
         refreshSpeedSetting()
         recentStage = nil; slowestStage = nil; slowestStageMs = 0
         lastRunLoopService = nowMs(); longestRunLoopGapMs = 0
@@ -4274,8 +4325,10 @@ final class Session {
         holding = true
         lastActivity = nowMs()
         // Released when the action stops working (nothing running, no request for idleMs: the
-        // caller is stuck). Explicit whole-task holds have no fixed wall-clock cutoff:
-        // their owner must keep heartbeating; EOF, Stop and lost permissions still release.
+        // caller is stuck). Explicit whole-task holds (untilDone) have no wall-clock cutoff here:
+        // their owner must keep heartbeating, and the bridge bounds them itself (HOLDGAP1, src/index.js
+        // armPlanGap: no agent call for the plan gap, or the 30-minute limit, ends the hold cleanly);
+        // EOF, Stop and lost permissions still release.
         Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] t in
             guard let s = self else { t.invalidate(); return }
             if !s.holding { t.invalidate(); return }
@@ -4304,7 +4357,7 @@ final class Session {
         measuredStage("overlay_show") { showOverlay() }
         // Showing the overlay pumps the run loop. A real disable or Stop may
         // have released input during it; never acknowledge a hold we lost.
-        guard holding && !aborted && CGEvent.tapIsEnabled(tap: tap) else {
+        guard holding && !aborted && (CGEvent.tapIsEnabled(tap: tap) || rearmTaps(.tapDisabledByTimeout)) else {
             if holding { releaseTakeover("tap_disabled") }
             throw Halt.bad("takeover_expired", "input hold lost while showing overlay")
         }
@@ -4371,6 +4424,9 @@ final class Session {
         var out: [String: Any] = ["active": holding, "releasedBy": releasedBy ?? NSNull(), "aborted": aborted, "abortedBy": abortedBy ?? NSNull(),
                                  "swallowedKeys": swallowedKeys, "swallowedPointer": swallowedPointer]
         if let failure = tapFailure { out["tapDiagnostic"] = failure }
+        // TAKE8: finite counts, only when non-zero (re-armed taps; user events that slipped through meanwhile).
+        if tapRearms > 0 { out["tapRearms"] = tapRearms }
+        if rearmSlipped > 0 { out["rearmSlipped"] = rearmSlipped }
         return out
     }
 
@@ -4501,6 +4557,10 @@ final class Session {
         defer {
             if [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp].contains(e.type) {
                 lastKeyPostedAt = Date().timeIntervalSince1970 * 1000
+            }
+            // FIELDFIX1: which key code this session last posted when (postedKeys on the end reply).
+            if [.keyDown, .keyUp, .flagsChanged].contains(e.type), let code = rec["key"] as? Int, (0..<128).contains(code) {
+                postedKeyAt[code] = Date().timeIntervalSince1970 * 1000
             }
         }
         if dry {
@@ -4647,11 +4707,17 @@ final class Session {
             }
         case "_inject":
             let kind = c["kind"] as? String ?? "key"
-            if kind == "monitorDisabled" {
-                recordMonitorDisabled(.tapDisabledByTimeout)
-            } else if kind == "tapDisabled" {
-                // The native callback receives disable notifications before hold and after release too.
-                recordTapDisabled(c["reason"] as? String == "user_input" ? .tapDisabledByUserInput : .tapDisabledByTimeout)
+            let disabled: CGEventType = c["reason"] as? String == "user_input" ? .tapDisabledByUserInput : .tapDisabledByTimeout
+            if kind == "monitorDisabled" || kind == "tapDisabled" {
+                // The system's disable notice, delivered to the production callback itself (TAKE8: re-armed during a hold,
+                // else recorded as before). The native callbacks receive these before a hold and after release too.
+                // r2: the system turned that tap off first (the model the shared setTap / isTapOn path reads in a dry run).
+                if dry { fakeTapOn[kind == "tapDisabled" ? .takeover : .monitor] = false }
+                let callback = kind == "tapDisabled" ? takeoverCallback : tapCallback
+                if let proxy = OpaquePointer(bitPattern: 1), let e = CGEvent(source: nil) { _ = callback(proxy, disabled, e, nil) }
+            } else if c["via"] as? String == "monitor" {
+                // TAKE8: a user event that reached the listen-only tap (one that slipped past the takeover tap).
+                observe(kind == "button" ? .leftMouseDown : kind == "move" ? .mouseMoved : .keyDown, userData: 0)
             } else if holding && kind == "escUp" && releasePending {
                 releaseTakeover("esc")
                 r["swallowed"] = true
@@ -4661,7 +4727,7 @@ final class Session {
                 r["swallowed"] = true
                 r["speed"] = speed
             } else if holding && kind == "shake" {
-                // One held pointer move of `dx` (and `dy`) points: repeated, it is the shake gesture.
+                // One held pointer move of `dx` (and `dy`) points (a wiggle: dropped like any move, never a stop).
                 swallow(.mouseMoved, esc: false, dx: num(c["dx"]) ?? 0, dy: num(c["dy"]) ?? 0)
                 r["swallowed"] = true
             } else if holding {
@@ -4679,6 +4745,10 @@ final class Session {
             if let v = c["stuckClears"] as? Bool { fakeStuckClears = v; fakeStuckClearKeys = nil }
             if let v = c["stuckClears"] as? [NSNumber] { fakeStuckClears = true; fakeStuckClearKeys = Set(v.map { $0.intValue }) }
             if let v = num(c["keyIdle"]) { fakeKeyIdle = v }
+            if let ks = c["combinedHeldKeys"] as? [NSNumber] { fakeCombinedHeldKeys = ks.map { $0.intValue } }   // FIELDFIX1
+            if let v = num(c["hidKeyDownAgo"]) { fakeHidKeyDownAgo = v }
+            if let v = num(c["combinedKeyDownAgo"]) { fakeCombinedKeyDownAgo = v }
+            if let v = c["rearm"] as? Bool { fakeTapStuck = !v }
             if dry {
                 if let m = c["layout"] as? [String: String] { fakeLayoutChars = Dictionary(uniqueKeysWithValues: m.compactMap { k, v in Int(k).map { ($0, v) } }) }
                 if let u = c["layoutUnreadable"] as? Bool { fakeLayoutUnreadable = u }
@@ -4868,7 +4938,8 @@ final class Session {
         if pendingRestore { restored = restoreClipboard()["restored"] ?? NSNull() }
         reply(req, ["ok": true, "reason": reason, "released": released, "restored": restored,
                     "inputSpeed": ["value": speed, "saveState": speedSaveState],
-                    "lastPostedAt": lastKeyPostedAt ?? NSNull()])
+                    "lastPostedAt": lastKeyPostedAt ?? NSNull(),
+                    "postedKeys": Dictionary(uniqueKeysWithValues: postedKeyAt.map { (String($0.key), $0.value) })])
         if dry { pb.releaseGlobally() }
         veil?.waitUntilGone()
         exit(0)

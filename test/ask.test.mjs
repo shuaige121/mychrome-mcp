@@ -98,7 +98,7 @@ const ask = (w, a) => {
   return r;
 };
 const markerOf = (w, sel) => w.__chromeBridge.markers.indexOf(w.document.querySelector(sel));
-const TEXT = { title: '需要你输入：登录密码', hint: '输入完成后按回车，再回到原 AI 对话说“继续”', hintMulti: '输入完成后按 ⌘+回车，再回到原 AI 对话说“继续”', brand: 'MyChrome · AI 在等你', tab: '【需要你输入】' };
+const TEXT = { title: '需要你输入：登录密码', hint: '输入完成后按回车，再在 MyChrome 点「继续」', hintMulti: '输入完成后按 ⌘+回车，再在 MyChrome 点「继续」', brand: 'MyChrome · AI 在等你', tab: '【需要你输入】' };
 const host = (w) => w.document.querySelectorAll('[data-mychrome-ask]');
 const noteText = (w) => [...host(w)].map(h => h.shadowRoot ? h.shadowRoot.textContent : '').join('|');
 
@@ -138,7 +138,7 @@ console.log('src/page/ask.js (jsdom)');
   assert.equal(w.__scrolled, undefined, 'the page script must not scroll the field');
   assert.equal(host(w).length, 1);
   assert.equal(w.__shadowMode, 'closed');
-  assert.match(noteText(w), /需要你输入：登录密码.*输入完成后按回车，再回到原 AI 对话说“继续”.*MyChrome · AI 在等你/);
+  assert.match(noteText(w), /需要你输入：登录密码.*输入完成后按回车，再在 MyChrome 点「继续」.*MyChrome · AI 在等你/);
   assert.equal(host(w)[0].style.pointerEvents, 'none', 'the highlight would catch the user\'s clicks');
   // Spotlight: the rest of the page dimmed around the field; the tab title says it too.
   const spot = host(w)[0].shadowRoot.firstElementChild;
@@ -452,9 +452,14 @@ function fakeBridge() {
       if (s.name === 'locate') {
         const marker = Number(s.vars.MARKER), el = page.__chromeBridge.markers[marker];
         page.__chromeBridgeFieldTarget = { token: 'native-focus', el: el?.control || el, marker, url: page.location.href };
+        // CONT7-INTEG: locate.js's `field` fact for the element (field mode: a label means its control), as production
+        // returns it; a field hand-off's setup reads it on a tab whose earlier hand-off still waits for the user.
+        const fe = el?.tagName === 'LABEL' && el.control ? el.control : el;
+        const field = fe && (/^(input|textarea|select)$/i.test(fe.tagName) || fe.isContentEditable)
+          ? { type: String(fe.isContentEditable ? 'contenteditable' : (fe.type || fe.tagName)).toLowerCase(), autocomplete: '', name: '' } : null;
         return { bounds: target().bounds, focusToken: 'native-focus', view: { innerWidth: 1200, innerHeight: 800, outerWidth: 1200, outerHeight: 900 },
         aim: { x: 100, y: 112 }, rect: { x: 10, y: 100, width: 200, height: 24 },
-        visible: { x: 10, y: 100, width: 200, height: 24 }, hitOk: true, chain: [] };
+        visible: { x: 10, y: 100, width: 200, height: 24 }, hitOk: true, chain: [], field };
       }
       if (s.name !== 'ask') throw new Error(`unexpected page script ${s.name}`);
       const r = askRaw(page, s.vars.ASK);   // as the server gets it (entered.at included)
@@ -490,6 +495,9 @@ async function world() {
   idx.__setBridgeForTests(fakeBridge());
   idx.__notifyForTests({ send: (t) => { assert.equal(nativeHeld, false, 'notification must follow input release'); notes.push(t); }, everyMs: 60_000 });
   idx.__setWaitPollForTests(20, 15, 400);
+  // CONT7-INTEG: each scenario starts with no hand-off waiting for Continue (r4 keeps an earlier scenario's hand-off pending;
+  // on such a tab a field hand-off's setup may only focus a text field, and these scenarios are independent).
+  idx.__continuationForTests().store.reset();
   await T.registerTab(10, page.location.href, { windowId: 7, agentName: 'ask-test' });
 }
 const call = async (name, args = {}) => {
@@ -499,13 +507,17 @@ const call = async (name, args = {}) => {
 function assertContinuationRequired(text) {
   assert.match(text, /观察已结束/);
   assert.match(text, /不代表收到继续授权/);
-  assert.match(text, /若用户尚未在本次交接后于原对话明确说“继续”，先等待/);
-  assert.match(text, /收到后先 read_page 核对同一页面，再恢复原任务/);
-  assert.match(text, /此前的任务授权不能替代本次继续指令/);
-  assert.doesNotMatch(text, /自动接着做|自己接着做|不用回去|再接着做|用户应该已经提交|用户可能已经提交/);
+  assert.match(text, /要等用户在 MyChrome 点「继续」（或在对话框里选继续）/);
+  assert.match(text, /再 read_page 同一页面，之后才能输入/);
+  assert.match(text, /不要复述用户输入的内容/);
+  assert.doesNotMatch(text, /说“继续”|自动接着做|自己接着做|不用回去|再接着做|用户应该已经提交|用户可能已经提交/);
 }
 const taskFile = path.join(tmp, 'lock', 'tasks', `${process.pid}.json`);
 const readTask = async () => JSON.parse(await readFile(taskFile, 'utf8').catch(() => 'null'));
+/** CONT7-CORE r2 ("r4 interface", contracts-batch7.md): after a hand-off's observation ends, the worker's task-state file
+ * stays only to publish the hand-off still waiting for the user's Continue (`handoff`); the reminder itself is gone. */
+const reminderGone = t => t === null || (t.alert == null && t.alertToken == null && t.alertTab == null &&
+  ['pending', 'read_needed'].includes(t.handoff?.state) && Object.keys(t.handoff).sort().join() === 'generation,id,since,state,tabId,windowId');
 const later = (ms, f) => setTimeout(f, ms);
 
 {
@@ -555,7 +567,7 @@ const later = (ms, f) => setTimeout(f, ms);
   assert.ok(helped?.since >= callAt && helped.since <= initialBlockAt, 'helped.since must retain the original call boundary');
   assert.ok(helped.until >= readyAt);
   assert.equal(log.filter(entry => entry === 'click').length, 1); assert.equal(log.filter(entry => entry === 'release').length, 1);
-  assert.equal(notes.length, 1); assert.equal(host(page).length, 0); assert.equal(await readTask(), null);
+  assert.equal(notes.length, 1); assert.equal(host(page).length, 0); assert.ok(reminderGone(await readTask()));
   ok('slow preflight and verified release do not consume the field wait; trusted Return after readiness is observed, with original ownership timing and explicit continuation');
 }
 {
@@ -581,7 +593,7 @@ const later = (ms, f) => setTimeout(f, ms);
   assert.equal(result.isError, false, result.text); assert.ok(readyAt - callAt >= 600);
   assert.match(result.text, /^✅ 页面已经变了/); assert.match(result.text, /等了 0 秒/);
   assertContinuationRequired(result.text);
-  assert.ok(reads > 1); assert.equal(notes.length, 1); assert.equal(await readTask(), null);
+  assert.ok(reads > 1); assert.equal(notes.length, 1); assert.ok(reminderGone(await readTask()));
   assert.ok(log.every(entry => entry.startsWith('eval block ')), 'plain wait must remain read-only');
   ok('slow initial page check does not consume a reason-only wait; navigation after readiness is observed without input');
 }
@@ -612,7 +624,7 @@ const later = (ms, f) => setTimeout(f, ms);
   later(60, async () => {
     menu = await readTask();
     assert.equal(host(page).length, 1, 'no highlight while waiting');
-    assert.match(noteText(page), /输入完成后按回车，再回到原 AI 对话说“继续”/);
+    assert.match(noteText(page), /输入完成后按回车，再在 MyChrome 点「继续」/);
     page.document.querySelector('#pw').value = 'my-secret-pass';
     key(page, page.document.querySelector('#pw'));
   });
@@ -623,7 +635,7 @@ const later = (ms, f) => setTimeout(f, ms);
   assert.doesNotMatch(r.text, /my-secret-pass/);
   assert.ok(log.includes('select 10'), log.join('\n'));
   assert.equal(notes.length, 1);
-  assert.match(notes[0], /完成后按回车，再回到原 AI 对话说“继续”/);
+  assert.match(notes[0], /完成后按回车，再在 MyChrome 点「继续」/);
   assert.doesNotMatch(notes[0], /观察|自动|自己接着做/);
   assert.equal(menu && menu.alert, '需要你处理：shop.test 在高亮的框里输入：登录密码');
   assert.equal(menu && menu.alertTab, 10, 'the menu bar does not know which tab waits (「带我去」)');
@@ -631,7 +643,7 @@ const later = (ms, f) => setTimeout(f, ms);
   assert.equal(log.some(x => x.startsWith('restore ') || x === 'handBack' || x === 'warp'), false, 'successful handoff must not restore focus');
   assert.equal(log.filter(x => x === 'release').length, 1, 'handoff releases exactly once before notification');
   assert.equal(host(page).length, 0, 'the highlight stayed');
-  assert.equal(await readTask(), null, 'the menu-bar alert stayed after the user was done');
+  assert.ok(reminderGone(await readTask()), 'the menu-bar alert stayed after the user was done');
   ok('Return ends observation without a chat reply: result, page hint and notification require explicit continue before reading and resuming; no private value returned');
 }
 {
@@ -650,13 +662,13 @@ const later = (ms, f) => setTimeout(f, ms);
     assert.equal(result.isError, false, result.text);
     assert.match(result.text, /提交了表单/);
     assertContinuationRequired(result.text);
-    assert.match(hint, /Press Return when done, then say "continue" in your original AI conversation/);
-    assert.match(notes[0], /Press Return when done, then say "continue" in your original AI conversation/);
+    assert.match(hint, /Press Return when done, then click Continue in MyChrome/);
+    assert.match(notes[0], /Press Return when done, then click Continue in MyChrome/);
     assert.doesNotMatch(hint + notes[0], /observation|carries on|automatically/);
     assert.equal(host(page).length, 0);
-    assert.equal(await readTask(), null);
+    assert.ok(reminderGone(await readTask()));
   } finally { process.env.CHROME_BRIDGE_LANG = 'zh'; }
-  ok('trusted form submit ends the real field wait; English page hint and notification ask for continue in the original AI conversation');
+  ok('trusted form submit ends the real field wait; English page hint and notification ask for the Continue click in MyChrome');
 }
 {
   // I18N1 (new fix): CHROME_BRIDGE_UI_LANG=en wins over the older CHROME_BRIDGE_LANG=zh this file sets: the page hint and the
@@ -675,7 +687,7 @@ const later = (ms, f) => setTimeout(f, ms);
     const result = await call('wait_for_user', { tab: 10, field: markerOf(page, '#pw'), reason: 'login password', minutes: 0.05 });
     assert.equal(result.isError, false, result.text);
     assert.match(result.text, /提交了表单/);
-    assert.match(hint, /Press Return when done, then say "continue" in your original AI conversation/, 'I18N1 field highlight: English under CHROME_BRIDGE_UI_LANG=en');
+    assert.match(hint, /Press Return when done, then click Continue in MyChrome/, 'I18N1 field highlight: English under CHROME_BRIDGE_UI_LANG=en');
     assert.match(notes[0], /^Needs you: type login password in the highlighted field/, 'I18N1 field notification: English under CHROME_BRIDGE_UI_LANG=en');
   } finally { delete process.env.CHROME_BRIDGE_UI_LANG; }
   ok('I18N1: CHROME_BRIDGE_UI_LANG=en makes the field highlight and its notification English (it wins over CHROME_BRIDGE_LANG)');
@@ -698,11 +710,11 @@ const later = (ms, f) => setTimeout(f, ms);
       assertContinuationRequired(result.text);
       assert.equal(notes.length, 1);
       assert.match(notes[0], language === 'en'
-        ? /Handle this yourself, then say "continue" in your original AI conversation/
-        : /请自行处理，完成后回到原 AI 对话说“继续”/);
+        ? /Handle it yourself; if the AI hands the page to you, a Continue button appears in MyChrome\./
+        : /请自行处理；如果 AI 把页面交给你，MyChrome 里会出现「继续」按钮。/);   // TEXT7 r2 (Codex A1): the block notice promises no button
       assert.doesNotMatch(notes[0], /观察|observation|carries on|自动接着做|处理完它会接着做/);
       assert.equal(idx.__blocksForTests().size, 0);
-      assert.equal(await readTask(), null);
+      assert.ok(reminderGone(await readTask()));
       assert.ok(log.every(entry => entry.startsWith('eval block ')), 'challenge observation sent an action');
     } finally { process.env.CHROME_BRIDGE_LANG = 'zh'; }
   }
@@ -719,10 +731,10 @@ const later = (ms, f) => setTimeout(f, ms);
       assert.match(result.text, /^✅ 页面已经变了/);
       assertContinuationRequired(result.text);
       assert.match(notes[0], language === 'en'
-        ? /Handle this yourself, then say "continue" in your original AI conversation/
-        : /请自行处理，完成后回到原 AI 对话说“继续”/);
+        ? /Handle it yourself, then click Continue in MyChrome/
+        : /请自行处理，完成后在 MyChrome 点「继续」/);
       assert.doesNotMatch(notes[0], /观察|observation|carries on|自动接着做/);
-      assert.equal(await readTask(), null);
+      assert.ok(reminderGone(await readTask()));
       assert.ok(log.every(entry => entry.startsWith('eval block ')), 'plain observation sent an action');
     } finally { process.env.CHROME_BRIDGE_LANG = 'zh'; }
   }
@@ -874,16 +886,16 @@ const later = (ms, f) => setTimeout(f, ms);
   assert.match(r.text, new RegExp(`^⏳ 等了 [\\d.]+ 分钟，用户还没在 \\[${m}\\] 输入完（短信验证码）。高亮已撤掉`));
   // Observing again does not authorize resuming input or asking for a secret in chat.
   assertContinuationRequired(r.text);
-  assert.match(r.text, /若用户仍希望等待，可再调用 wait_for_user 观察；不要在对话里索要这项私密内容/);
+  assert.match(r.text, /若用户仍希望等待，可再调用 wait_for_user 观察（交接未结束时 field 只能是文本框）；不要在对话里索要这项私密内容/);
   assert.equal(host(page).length, 0, 'a highlight left on the page after the wait gave up');
-  assert.equal(await readTask(), null);
+  assert.ok(reminderGone(await readTask()));
   later(40, () => key(page, page.document.querySelector('#pw')));
   const again = await call('wait_for_user', { tab: 10, field: m, reason: '短信验证码', minutes: 0.05 });
   assert.match(again.text, /（框是空的）/);
   // Without field (a reason only), the alert goes with the wait too: run out, or cancelled (2026-10-19: one stayed a day).
   const plain = await call('wait_for_user', { tab: 10, reason: '在这个页面登录', minutes: 0.003 });
   assert.match(plain.text, /^⏳ 等了 [\d.]+ 分钟，用户还没处理（在这个页面登录）/);
-  assert.equal(await readTask(), null, 'the menu-bar alert stayed after a wait without field ran out');
+  assert.ok(reminderGone(await readTask()), 'the menu-bar alert stayed after a wait without field ran out');
   const ac = new AbortController();
   const shown = async () => { for (let t = Date.now(); Date.now() - t < 3000; await new Promise(r => setTimeout(r, 10))) { const j = await readTask(); if (j && j.alert) return j; } return null; };
   const cancelled = idx.callTool({ params: { name: 'wait_for_user', arguments: { tab: 10, reason: '在这个页面登录', minutes: 0.05 } } }, { signal: ac.signal });
@@ -891,7 +903,7 @@ const later = (ms, f) => setTimeout(f, ms);
   ac.abort();
   await cancelled;
   assert.equal(during && during.alert, '需要你处理：shop.test 在这个页面登录');
-  assert.equal(await readTask(), null, 'the menu-bar alert stayed after a wait without field was cancelled');
+  assert.ok(reminderGone(await readTask()), 'the menu-bar alert stayed after a wait without field was cancelled');
   // One put there meanwhile (the page itself now asks for a person) is not this wait's to take down.
   const captcha = { kind: 'captcha', vendor: '', evidence: 'recaptcha', site: 'shop.test', since: Date.now(), toldAt: Date.now() };
   const replaced = call('wait_for_user', { tab: 10, reason: '在这个页面登录', minutes: 0.003 });
@@ -901,7 +913,7 @@ const later = (ms, f) => setTimeout(f, ms);
   assert.equal(idx.__blocksForTests().get(10), captcha, 'a block put there during the wait was taken down with it');
   idx.__blocksForTests().delete(10);
   await call('wait_for_user', { tab: 10, reason: '在这个页面登录', minutes: 0.003 });   // the menu bar written clear again
-  assert.equal(await readTask(), null);
+  assert.ok(reminderGone(await readTask()));
   ok('nobody comes: the highlight and the menu-bar alert go (also without field: run out or cancelled); the next call highlights again; an empty field is said so');
 }
 {
@@ -930,14 +942,15 @@ const later = (ms, f) => setTimeout(f, ms);
   const older = idx.callTool({ params: { name: 'wait_for_user', arguments: { tab: 10, field: marker, reason: '第一个等待', minutes: 0.05 } } }, { signal: ac.signal });
   const oldTask = await shown(t => !!t.alertToken);
   const newer = call('wait_for_user', { tab: 10, field: marker, reason: '新的等待', minutes: 0.05 });
-  const newTask = await shown(t => t.alertToken !== oldTask.alertToken);
+  // The newer alert itself (CONT7-CORE r3: the card may also carry only the older, still pending hand-off for a moment).
+  const newTask = await shown(t => !!t.alertToken && t.alertToken !== oldTask.alertToken);
   assert.equal(newTask.sessionGeneration, oldTask.sessionGeneration);
   ac.abort();
   await older;
   assert.equal((await readTask())?.alertToken, newTask.alertToken, 'older field cleanup erased a newer wait');
   key(page, page.document.querySelector('#pw'));
   await newer;
-  assert.equal(await readTask(), null);
+  assert.ok(reminderGone(await readTask()));
   // The successful Return path also clears only its own instance.
   await world();
   const finishing = call('wait_for_user', { tab: 10, field: markerOf(page, '#pw'), reason: '正在输入', minutes: 0.05 });
@@ -1170,16 +1183,17 @@ const later = (ms, f) => setTimeout(f, ms);
   const tools = idx.__toolsForTests();
   const w = tools.find(t => t.name === 'wait_for_user');
   assert.ok(w.inputSchema.properties.field, 'wait_for_user has no field');
-  assert.match(w.description, /has not already explicitly said continue in the original conversation after this handoff, wait/);
-  assert.match(w.description, /Once they have, read_page on the same tab before resuming/);
-  assert.match(w.inputSchema.properties.field.description, /Return ends observation, not permission to resume/);
+  // TEXT7 (CONT7, Amendment r4): the continuation is the Continue click (or the client's dialog), and the server refuses until then.
+  assert.match(w.description, /The tab refuses input until the user clicks Continue in MyChrome or accepts the client's dialog/);
+  assert.match(w.description, /then read_page it first/);
+  assert.match(w.inputSchema.properties.field.description, /Return only ends observation/);
   const instructions = idx.serverInstructions({ home: '/nonexistent-home', execPath: '/nonexistent/node' });
   assert.match(instructions, /instead of asking in chat, call wait_for_user/);
-  assert.match(instructions, /explicitly said "continue" in the original conversation after this handoff/);
-  assert.match(instructions, /if already received, do not ask them to repeat it/);
-  assert.match(instructions, /Earlier task authorization does not replace this continuation instruction/);
-  assert.match(instructions, /server does not read chat replies or enforce a cross-client continuation gate/);
-  ok('tool schema and server instructions require explicit continuation as an agent protocol, without claiming a server chat gate');
+  assert.match(instructions, /After a hand-off, input on that tab is refused until the user clicks Continue in MyChrome or accepts the client's dialog/);
+  assert.match(instructions, /a chat reply, Return, navigation or a cleared challenge does not count/);
+  assert.match(instructions, /Then read_page the same tab before input/);
+  assert.doesNotMatch(instructions, /explicitly said "continue"|does not read chat replies|cross-client continuation gate/);
+  ok('tool schema and server instructions name the Continue click (or the client\'s dialog) the server waits for, then read_page');
 }
 
 console.log(`\nask tests passed (${passed}).`);

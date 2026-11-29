@@ -2064,6 +2064,8 @@ console.log('\nindex.js tool flows (jsdom page + the helper in DRY-RUN; no Chrom
       },
       listTabs: async () => ({ ok: true, frontmost: 'Google Chrome', chromePid: 42,
         windows: [{ id: currentIdentity.windowId, index: 1, minimized: false, tabs: [{ id: currentIdentity.tabId, url: pg.w.location.href, title: 't', active: true }, ...(opts.extraTabs || [])] }] }),
+      // SYSDLG7: the macOS system-prompt check (chromectl sysdialog) never reads the real screen here: no prompt seen.
+      systemDialogProbe: async () => ({ systemDialog: false }),
       pageDialog: async requested => {
         if (requested) assert.deepEqual([requested.tabId, requested.windowId, requested.chromePid, requested.cgWindow], [5, 1, 42, 7]);
         return opts.dialog ? { ok: true, open: true, known: true, identity: { version: 1, tabId: 5, windowId: 1, chromePid: 42, cgWindow: 7, dialogCgWindow: 90, token: 'fixture-dialog' }, ...opts.dialog } : { ok: true, open: false };
@@ -2152,6 +2154,8 @@ console.log('\nindex.js tool flows (jsdom page + the helper in DRY-RUN; no Chrom
         throw new Error('newWindow reached in a test');
       },
       profiles: async () => ({ ok: true, default: 'Profile 3', profiles: [{ dir: 'Profile 3', name: '庄严', user: 'u@test', appleEventsJS: true }] }),
+      // PROF9: the window → profile read (chromectl windowprofiles) is not known here: windows are 「用户资料：不确定」.
+      windowProfiles: async () => null,
       restoreScene: async (sc, o) => { await o.native({ kind: 'restoreScene' }, { policy: 'restore' }); log.push('restore'); opts.lastRestoreOpts = o; opts.lastRestoreScene = sc; return { ok: true }; },
       restoreApp: async (pid, o) => { log.push(`restoreApp ${pid}`); opts.lastRestoreAppOpts = o; return { ok: true, appFrontmost: true }; },
       openInputSession: () => {
@@ -2259,6 +2263,8 @@ console.log('\nindex.js tool flows (jsdom page + the helper in DRY-RUN; no Chrom
     await fn(); passed++; passedFlows++; console.log(`  ok  ${name}`);
   }
 
+  // CATALOG1: recorded through MCP input calls; saved and replayed from the GUI's entry point (ROUTINES.query: the MCP
+  // routines tool is gone, site_flow took its place).
   await ta2('MCP records a contiguous prefix and replays it with fresh markers through the native input path', async () => {
     await fresh();
     // Both recorded actions need a real result; focus alone is not replay evidence.
@@ -2278,10 +2284,11 @@ console.log('\nindex.js tool flows (jsdom page + the helper in DRY-RUN; no Chrom
       await invoke('read_page', { tab: 5, full: true });
       const second = await invoke('click', { tab: 5, marker: m('#plain') });
       assert.notEqual(second.isError, true, JSON.stringify(second));
-      const history = (await invoke('routines', { action: 'history' })).structuredContent.result;
+      const gui = idx.__routinesForTests();
+      const history = await gui.query({ action: 'history' });
       const events = history.events.filter(event => event.replayable);
       assert.equal(events.length, 2, JSON.stringify(history));
-      const saved = (await invoke('routines', { action: 'save', name: 'Reach the plain control', eventIds: events.map(event => event.id).reverse() })).structuredContent?.result;
+      const saved = await gui.query({ action: 'save', name: 'Reach the plain control', eventIds: events.map(event => event.id).reverse() });
       assert.ok(saved?.id, 'saving chronological range must succeed');
       process.env.CHROME_BRIDGE_ROUTINE_RECORDING = '0';
       await fresh();
@@ -2290,7 +2297,7 @@ console.log('\nindex.js tool flows (jsdom page + the helper in DRY-RUN; no Chrom
       const unrelated = pg.w.document.createElement('button');
       unrelated.textContent = 'Unrelated'; unrelated.setAttribute('data-rect', '900,60,120,30');
       pg.w.document.body.prepend(unrelated);
-      const result = (await invoke('routines', { action: 'run', id: saved.id, tab: 5, params: {}, nonce: 'offline-native-prefix' })).structuredContent?.result;
+      const result = await gui.query({ action: 'run', id: saved.id, tab: 5, params: {}, nonce: 'offline-native-prefix' });
       assert.equal(result?.status, 'completed', JSON.stringify(result));
       assert.equal(result.completed, 2);
       assert.equal(pg.clicks.near, 1); assert.equal(pg.clicks.plain, 1);
@@ -2498,10 +2505,11 @@ console.log('\nindex.js tool flows (jsdom page + the helper in DRY-RUN; no Chrom
     assert.equal(locatesAfterActivate(), 1, 'refused only after measuring again in front');
     assert.ok(!log.includes('click') && !log.includes('move') && !log.includes('wheel'));
     assert.equal(pg.clicks.near, undefined);
-    // The public receipt keeps the specific code (it is on the bounded list).
+    // The public receipt keeps the specific code (it is on the bounded list). TAKE8: the tab is named (the fixture's only
+    // window is the agent window, so a call without tab would be tab_required, test/take8.test.mjs).
     await fresh();
     backgroundTab({ stay: true });
-    const r = await idx.callTool({ params: { name: 'click', arguments: { marker: m('#near') } } }, {});
+    const r = await idx.callTool({ params: { name: 'click', arguments: { marker: m('#near'), tab: 5 } } }, {});
     assert.equal(r.isError, true);
     assert.equal(r.structuredContent.error.code, 'tab_hidden');
     assert.doesNotMatch(r.content[0].text, /DevTools|开发者工具/);
@@ -3097,30 +3105,31 @@ console.log('\nindex.js tool flows (jsdom page + the helper in DRY-RUN; no Chrom
     assert.doesNotMatch(out, /还原之前你动了键盘鼠标/);
   })));
 
-  await ta2('takeover: the user is typing (a key down, then keys a moment ago) → waits until they are done, then holds once (owner 2026-10-13)', () => withTakeover(() => withRetry({}, async () => {
+  await ta2('takeover: the user is typing (a key down, then keys a moment ago) → TAKE8 (user 2026-11-08; was: waits until they are done, owner 2026-10-13): not waited for, one reading, then held once', () => withTakeover(() => withRetry({}, async () => {
     const down = { keyIdle: 0, held: ['左 ⌘'] };
     await fresh({ idle: 0, hands: [down, down, down, { keyIdle: 0.2, held: [] }, { keyIdle: 1.45, held: [] }] });
     const out = await idx.click({ marker: m('#plain') });
-    assert.equal(count('hands'), 5, `readings: ${count('hands')}`);
-    assert.ok(log.lastIndexOf('hands') < log.indexOf('hold'), `held before the user was done: ${log.join(',')}`);
+    assert.equal(count('hands'), 1, `readings: ${count('hands')}`);
+    assert.ok(log.lastIndexOf('hands') < log.indexOf('hold'), `read after the hold: ${log.join(',')}`);
     assert.equal(count('hold'), 1);
-    assert.match(out, /等你停手/, 'withRetry explicitly enables timing diagnostics');
+    assert.doesNotMatch(out, /等你停手/, 'a wait for the user was reported');
     assert.doesNotMatch(out, /自动重试/);
   })));
 
-  await ta2('takeover: the pause comes while it waits for the user to stop typing → refused when they stop, nothing held (Codex r13 A1)', () => withTakeover(() => withRetry({}, async () => {
+  await ta2('takeover: the pause comes at the hands-off reading (TAKE8: one reading, no wait; was: while it waits for the user to stop typing) → refused right after it, nothing held (Codex r13 A1)', () => withTakeover(() => withRetry({}, async () => {
     const settingsFile = process.env.CHROME_BRIDGE_SETTINGS;
     const down = { keyIdle: 0, held: ['左 ⌘'] };
     const pause = () => { fsSync.writeFileSync(settingsFile, JSON.stringify({ paused: true })); const t = new Date(Date.now() + 5e6); fsSync.utimesSync(settingsFile, t, t); return down; };
     try {
-      await fresh({ idle: 0, hands: [down, pause, { keyIdle: 0.2, held: [] }, { keyIdle: 1.45, held: [] }] });
+      await fresh({ idle: 0, hands: [pause, { keyIdle: 0.2, held: [] }, { keyIdle: 1.45, held: [] }] });
       // A job running: the pause noticed here (not at the door) ends its card and keep-awake too (Codex/Fable r13 r2 A2).
       await idx.taskPlanTool({ task: 'Job P', steps: ['a', 'b'], estimate_minutes: 4 });
       const taskFile = path.join(path.dirname(process.env.CHROME_BRIDGE_LOCK), 'tasks', `${process.pid}.json`);
       assert.ok(fsSync.existsSync(taskFile));
-      await assert.rejects(idx.click({ marker: m('#plain') }), (e) => e.code === 'paused_by_user' && /等你停手/.test(e.message));
+      await assert.rejects(idx.click({ marker: m('#plain') }), (e) => e.code === 'paused_by_user' && !/等你停手/.test(e.message));
       assert.equal(count('hold'), 0, `held after the pause: ${log.join(',')}`);
-      assert.ok(!fsSync.existsSync(taskFile), 'the job card stayed after a pause noticed during the hands-off wait');
+      assert.equal(count('hands'), 1, 'more than one hands-off reading');
+      assert.ok(!fsSync.existsSync(taskFile), 'the job card stayed after a pause noticed at the hands-off reading');
       assert.ok(log.includes('awakeStop'), 'the job keep-awake kept running');
     } finally { try { fsSync.rmSync(settingsFile); } catch {} }
   })));
@@ -3136,13 +3145,13 @@ console.log('\nindex.js tool flows (jsdom page + the helper in DRY-RUN; no Chrom
     const out = await idx.click({ marker: m('#plain') });
     assert.doesNotMatch(out, /等你停手/, 'waited for our own keys');
     assert.equal(count('hands'), 1);
-    // A key 100 ms after our last one (the user typing during the hand-back): the user's, waited out.
+    // A key 100 ms after our last one (the user typing during the hand-back): the user's — TAKE8: not waited out either.
     const own2 = idx.__ownInputEndForTests();
     opts.hands = [{ keyIdle: 0.1, keyAt: own2 + 100, held: [] }, { keyIdle: 100, held: [] }];
     const handsBefore = count('hands');
     const out2 = await idx.click({ marker: m('#plain') });
-    assert.ok(count('hands') >= handsBefore + 2, 'did not recheck that the user finished');
-    assert.match(out2, /等你停手/, 'timing diagnostics report waiting for the later user input');
+    assert.equal(count('hands'), handsBefore + 1, 'waited for the user to finish');
+    assert.doesNotMatch(out2, /等你停手/, 'a wait for the later user input was reported');
   })));
 
   await ta2('takeover: a key reads as down but nothing was pressed for 30 s (its release was lost) → told at once which key, nothing sent; Shift held or a drag is waited for', () => withTakeover(() => withRetry({}, async () => {
@@ -3159,22 +3168,25 @@ console.log('\nindex.js tool flows (jsdom page + the helper in DRY-RUN; no Chrom
     assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`);
     assert.equal(count('hold'), 0);
     assert.equal(idx.__ownInputEndForTests(), own, 'a call that posted nothing moved the own-input time (Codex r12 A1)');
-    // Held without repeating (Shift while selecting, a slow drag): waited for, not called stuck (Codex r12 r2 A1).
+    // Held without repeating (Shift while selecting, a slow drag): not called stuck (Codex r12 r2 A1) and, TAKE8, not waited
+    // for: one reading; the hold checks again (here nothing is down at the hold: the click goes out).
     opts.hands = [{ keyIdle: 31, held: ['鼠标左键'] }, { keyIdle: 31, held: ['左 ⇧'] }, { keyIdle: 31, held: ['fn'] }, { keyIdle: 31, held: [] }];
     const out = await idx.click({ marker: m('#plain') });
-    assert.equal(count('hands'), 5);
+    assert.equal(count('hands'), 2);
     assert.match(out, /点击已发送.*结果未确认/);
   })));
 
-  await ta2('takeover: a modifier read as down for a whole round with no key event (its release was lost) → input_stuck; the hold time is reported for live checks', () => withTakeover(() => withRetry({}, async () => {
-    await fresh({ idle: 0 });
-    // maxWaitMs is bounded by the retry deadline: a 1.2 s round here.
+  await ta2('takeover: a modifier read as down with no key event (its release was lost) → TAKE8 (was: input_stuck after a whole round): no round, the hold refuses it (input_held) after a few quick tries; the hold time is reported for live checks', () => withTakeover(() => withRetry({}, async () => {
+    await fresh({ idle: 0, heldTimes: 10 });
     idx.__setRetryForTests({ maxMs: 1200, pauseMs: 10 });
     const stuck = { keyIdle: 70, held: ['左 ⌘'] };
     opts.hands = Array.from({ length: 40 }, () => stuck);
-    await assert.rejects(idx.click({ marker: m('#plain') }), (e) => e.code === 'input_stuck' && /「左 ⌘」一直按着/.test(e.message));
-    assert.equal(count('hold'), 0);
-    // Pressed again within the round (the set changed): the user, waited for, not stuck.
+    await assert.rejects(idx.click({ marker: m('#plain') }), (e) => e.code === 'input_held' && /此前已自动重试 3 次/.test(e.message));
+    assert.equal(count('hold'), 4, `holds: ${count('hold')}`);
+    assert.equal(count('hands'), 4, `readings: ${count('hands')}`);
+    await fresh({ idle: 0 });
+    idx.__setRetryForTests({ maxMs: 1200, pauseMs: 10 });
+    // Pressed again (the set changed): read once, held at once.
     idx.__setRetryForTests({ maxMs: 20_000, pauseMs: 10 });
     opts.hands = [{ keyIdle: 70, held: ['左 ⇧'] }, { keyIdle: 0.1, held: ['左 ⇧', '键码 0'] }, { keyIdle: 1.6, held: [] }];
     const prev = process.env.CHROME_BRIDGE_TIMING_DETAIL;
@@ -3187,11 +3199,14 @@ console.log('\nindex.js tool flows (jsdom page + the helper in DRY-RUN; no Chrom
     } finally { if (prev == null) delete process.env.CHROME_BRIDGE_TIMING_DETAIL; else process.env.CHROME_BRIDGE_TIMING_DETAIL = prev; }
   })));
 
-  await ta2('takeover: a key down at the hold every time for a while → waited out (not three quick tries and a refusal)', () => withTakeover(() => withRetry({}, async () => {
+  await ta2('takeover: a key or button down at the hold every time → TAKE8 (user 2026-11-08; was: waited out): three quick tries, then input_held, not_sent', () => withTakeover(() => withRetry({}, async () => {
     await fresh({ idle: 0, heldTimes: 5 });
-    const out = await idx.click({ marker: m('#plain') });
-    assert.equal(count('hold'), 6, `holds: ${count('hold')}`);
-    assert.match(out, /重试等待共 \d+ 秒，5 次/);
+    await assert.rejects(idx.click({ marker: m('#plain') }), (e) => {
+      assert.equal(e.code, 'input_held');
+      assert.match(e.message, /此前已自动重试 3 次/);
+      return true;
+    });
+    assert.equal(count('hold'), 4, `holds: ${count('hold')}`);
   })));
 
   await ta2('held-input notifications: at most one per window, the counts in between added up (a long job takes over 100+ times)', async () => {
@@ -3804,7 +3819,7 @@ console.log('\nindex.js tool flows (jsdom page + the helper in DRY-RUN; no Chrom
       addCaptcha();
       await assert.rejects(idx.readPage({ tab: 5 }), (e) => e.code === 'site_blocked' && /不代做、也不绕过/.test(e.message));
       assert.equal(told.length, 1, JSON.stringify(told));
-      assert.equal(told[0].t, 'Needs you: example.test is showing a reCAPTCHA check. The AI has given the keyboard and mouse back. Handle this yourself, then say "continue" in your original AI conversation.');
+      assert.equal(told[0].t, 'Needs you: example.test is showing a reCAPTCHA check. The AI has given the keyboard and mouse back. Handle it yourself; if the AI hands the page to you, a Continue button appears in MyChrome.');
       assert.ok(!/[\u4e00-\u9fff]/.test(told[0].t), told[0].t);
     } finally { if (prev === undefined) delete process.env.CHROME_BRIDGE_LANG; else process.env.CHROME_BRIDGE_LANG = prev; quiet(); }
   });
@@ -4037,7 +4052,7 @@ console.log('\nindex.js tool flows (jsdom page + the helper in DRY-RUN; no Chrom
   });
 
   // ── tool definitions routed (owner, 2026-10-07): the routing said once in the server instructions, tools kept short ──
-  await ta2('tool definitions stay small (19 under 15,000 characters, including routines and receipt ACK); no tool repeats the routing rule', async () => {
+  await ta2('tool definitions stay small (19 under 15,000 characters, including site_flow and receipt ACK; TIER1: ROUTE9\'s site_route no longer served); no tool repeats the routing rule', async () => {
     const tools = idx.__toolsForTests();
     const size = JSON.stringify(tools).length;
     assert.equal(tools.length, 19);
@@ -4069,14 +4084,15 @@ console.log('\nindex.js tool flows (jsdom page + the helper in DRY-RUN; no Chrom
 
   await ta2('server instructions: the user\'s visible page goes to MyChrome first (ROUTE1), then the routing with MyChrome last, the CAPTCHA rule, the shared action behaviour', async () => {
     const r = idx.serverInstructions({ home: '/nonexistent-home', execPath: '/nonexistent/node' });
-    assert.match(r, /It is the fallback, not the first choice, for pages the user is not watching\./);
+    assert.doesNotMatch(r, /site_route|Which tool a site gets/);   // TIER1: ROUTE9's routing lines became one open_tab line
     const clause = r.indexOf('If the user asks you to work on a page they already have open, to collaborate on their visible page, or to use their own Chrome, use MyChrome on that exact tab. This takes precedence over every route below.');
-    assert.ok(clause >= 0 && clause < r.indexOf('1. Public page or API'), 'the visible-page clause is missing or after the routes');
+    // TIER1: the route below the clause is the one open_tab line (MyChrome picks the tier in code: src/site-route.js openTier).
+    assert.ok(clause >= 0 && clause < r.indexOf('Open web pages with open_tab; MyChrome picks headless, a loaded tab or full takeover by itself.'), 'the visible-page clause is missing or after the routes');
     assert.match(r, /If MyChrome cannot act on the page the user needs, keep that page requirement and report the blocker;/);
     assert.doesNotMatch(r, /Claude in Chrome|installed here/);
     assert.match(r, /Never solve it or switch tools to get around it/);
     assert.match(r, /Esc pressed twice returns user_cancelled/);
-    assert.match(r, /computer use can see browsers but not click in them/);
+    assert.match(r, /computer use cannot click in browsers/);   // TRIM2 (batch 6) wording
   });
 
   await ta2('open_tab accepts why=other_tool_failed (another tool failed or was blocked); an unknown why is still refused', async () => {
@@ -4272,12 +4288,15 @@ console.log('\nindex.js tool flows (jsdom page + the helper in DRY-RUN; no Chrom
     const lockDuringSettle = [];
     await fresh({ chromeInfo: (tab, target) => target({ tabId: tab ?? 5, url: Number(tab) === opts.nativeOpened?.tabId ? 'https://example.test/landing' : pg.w.location.href }),
       onChromeInfo: () => lockDuringSettle.push(fsSync.existsSync(process.env.CHROME_BRIDGE_LOCK)) });
-    await assert.rejects(idx.openTabTool({ url: 'http://example.test/' }), (e) => {
+    // TIER1: why is an optional hint (MyChrome picks the tier); only a value outside the five is refused, before anything opens
+    // (was: no why refused, pointing at WebFetch/curl).
+    await assert.rejects(idx.openTabTool({ url: 'http://example.test/', why: 'because' }), (e) => {
       assert.equal(e.code, 'why_required');
-      assert.match(e.message, /公开网页用 WebFetch\/curl 或网站的 API/);
+      assert.match(e.message, /why 可以不填/);
+      assert.doesNotMatch(e.message, /WebFetch|Playwright/);
       return true;
     });
-    assert.ok(!log.some(x => x.startsWith('openTab')), 'opened a tab without a reason');
+    assert.ok(!log.some(x => x.startsWith('openTab')), 'opened a tab with an invalid why');
     const out = await idx.openTabTool({ url: 'http://example.test/', why: 'needs_user_login' });
     assert.ok(out.includes(`✅ 已在窗口 1 新开标签 tab=${opts.nativeOpened.tabId}`));
     assert.doesNotMatch(out, /u@test|庄严/);
@@ -4749,7 +4768,9 @@ console.log('\nindex.js tool flows (jsdom page + the helper in DRY-RUN; no Chrom
       assert.match(error.message, /Cloudflare/);
       assert.match(error.message, /不要重试，也不要换别的工具去绕过/);
       assert.match(error.message, new RegExp(`wait_for_user（tab=${tab}）`));
-      assert.match(error.message, new RegExp(`\n标签已打开：已在窗口 1 新开标签 tab=${tab}（后台打开，未替换原标签）。\n页面内容没有读取；不要重复 open_tab。$`));
+      assert.match(error.message, new RegExp(`\n标签已打开：已在窗口 1 新开标签 tab=${tab}（后台打开，未替换原标签）。\n` +
+        // PROF9 r1: the opened note names the window's profile (this fixture's window-profile read is not known).
+        'Chrome 用户资料：不确定（无法确认这个窗口属于哪个用户资料）。\n页面内容没有读取；不要重复 open_tab。$'));
       assert.deepEqual([...touched], [], 'read.js ran on the challenge page');
       assert.deepEqual(p5Track.evals.map(e => e.kind), ['block+read']);
       assert.equal(idx.__blocksForTests().get(tab)?.kind, 'challenge');
@@ -4893,7 +4914,9 @@ console.log('\nindex.js tool flows (jsdom page + the helper in DRY-RUN; no Chrom
       assert.deepEqual([out.noRetry, out.inputDelivery], [true, 'sent']);
       assert.match(out.message, /Cloudflare/);
       assert.match(out.message, /\n正在提醒用户（系统通知 \+ 菜单栏）并交还键盘鼠标，3 秒内尚未确认完成。\n不要重试，也不要换别的工具去绕过/);
-      assert.match(out.message, new RegExp(`\n标签已打开：已在窗口 1 新开标签 tab=${tab}（后台打开，未替换原标签）。\n页面内容没有读取；不要重复 open_tab。$`));
+      assert.match(out.message, new RegExp(`\n标签已打开：已在窗口 1 新开标签 tab=${tab}（后台打开，未替换原标签）。\n` +
+        // PROF9 r1: the opened note names the window's profile (this fixture's window-profile read is not known).
+        'Chrome 用户资料：不确定（无法确认这个窗口属于哪个用户资料）。\n页面内容没有读取；不要重复 open_tab。$'));
       assert.equal(restoring, 1, 'the hand-back did not start');
       assert.equal(idx.__blocksForTests().get(tab)?.kind, 'challenge');
       assert.equal(told.length, 0, 'told before the keyboard and mouse were back');
@@ -4971,9 +4994,11 @@ console.log('\nindex.js tool flows (jsdom page + the helper in DRY-RUN; no Chrom
   await ta2('P5 tool text: open_tab says its reply carries the read; the server instructions suggest one ToolSearch; definitions stay within 15,000', async () => {
     const r = idx.serverInstructions({ home: '/nonexistent-home', execPath: '/nonexistent/node' });
     // v5: the routing line itself (src/peers.js) says what open_tab returns; the ToolSearch advice is said once.
-    assert.match(r, /open_tab with `why` returns the page read \(read_page again for more or changes\); then the action tools\./);
+    // TIER1: the `use` line that said "open_tab with `why` returns the page read." is gone with ROUTE9's routing lines; the
+    // fact stays in open_tab's own description.
+    assert.match(idx.__toolsForTests().find(t => t.name === 'open_tab').description, /returns tab id plus its read_page output/);
     assert.doesNotMatch(r, /then read_page and the action tools|open_tab returns the new tab's read_page output/);
-    assert.equal(r.match(/When your client supports it, load all MyChrome tools with one ToolSearch call\./g)?.length, 1);
+    assert.equal(r.match(/If you have ToolSearch, load all MyChrome tools with one call\./g)?.length, 1);   // TRIM2 wording (conditional, Codex QA B1)
     const tools = idx.__toolsForTests();
     assert.ok(JSON.stringify(tools).length <= 15000);
   });

@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Property for Rent in Singapore | Rentals fixture</title>
+<!-- CATALOG1 fixture (docs/catalog1-design.md §9.5): a fake rental search site shaped like the one the design was written
+     for. Nothing here is real: names, phone numbers, agencies and listings are invented. The inline script renders from the
+     URL: propertyTypeGroup (N condo, H hdb, L landed), minPrice/maxPrice, minSize/maxSize, mrtStations (repeated), page
+     (20 per page), roomType (an unknown value: zero results), beds (dropped from the URL by the site), sort (ignored).
+     The title says which filters are applied, as the real site's title did on 2026-11-23. Rendering waits 40 ms
+     (aria-busy meanwhile). ?open=filters / ?open=mrt shows that dialog; ?challenge=1 shows a bot check. -->
+<style>
+  .card { border: 1px solid #ccc; margin: 4px; padding: 4px; }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <a href="/">Rentals</a>
+  <div role="combobox" aria-label="Search Location" tabindex="0">Search Location</div>
+  <button type="button" id="mrt-open">Search by MRT/LRT</button>
+  <button type="button" id="filters-open">Filters</button>
+  <button type="button">Save Search</button>
+  <section id="recent" class="dropdown">
+    <h3>Recent Searches</h3>
+    <ul>
+      <li><button type="button">Landed S$ 7,654 - 8,765 · 2,345 sqft</button></li>
+      <li><button type="button">Condo near DT3 Hillview</button></li>
+    </ul>
+  </section>
+  <nav aria-label="Account">
+    <span>Signed in as owner.fixture@example.test</span>
+    <button type="button">Profile</button>
+  </nav>
+  <form id="login" hidden><input type="password" name="password" aria-label="Password"></form>
+</header>
+
+<div role="dialog" aria-modal="true" aria-label="Filters" id="filters" hidden>
+  <fieldset><legend>Property type</legend>
+    <button type="button" aria-pressed="false">Condo</button>
+    <button type="button" aria-pressed="false">HDB</button>
+    <button type="button" aria-pressed="false">Landed</button>
+  </fieldset>
+  <div class="group"><h4>Price</h4>
+    <input type="text" placeholder="Min" aria-label="Min" value="">
+    <input type="text" placeholder="Max" aria-label="Max" value="">
+  </div>
+  <div class="group"><h4>Floor size</h4>
+    <input type="text" placeholder="Min" aria-label="Min" value="">
+    <input type="text" placeholder="Max" aria-label="Max" value="">
+  </div>
+  <div class="group"><h4>Bedroom</h4>
+    <button type="button" aria-pressed="false">Studio</button>
+    <button type="button" aria-pressed="false">1</button>
+    <button type="button" aria-pressed="false">2</button>
+    <button type="button" aria-pressed="false">3</button>
+    <button type="button" aria-pressed="false">4</button>
+    <button type="button" aria-pressed="false">5+</button>
+  </div>
+  <div class="group"><h4>Bathroom</h4>
+    <button type="button" aria-pressed="false">1</button>
+    <button type="button" aria-pressed="false">2</button>
+    <button type="button" aria-pressed="false">3</button>
+    <button type="button" aria-pressed="false">4</button>
+    <button type="button" aria-pressed="false">5+</button>
+  </div>
+  <div class="group"><h4>Rental type</h4>
+    <button type="button" aria-pressed="true">Any</button>
+    <button type="button" aria-pressed="false">Entire Unit</button>
+    <button type="button" aria-pressed="false">Room Only</button>
+  </div>
+  <div class="group">
+    <button type="button" aria-expanded="false" id="mrt-distance">Distance to MRT</button>
+    <div id="mrt-distance-body" hidden>
+      <button type="button" aria-pressed="false">&lt; 250 m</button>
+      <button type="button" aria-pressed="false">&lt; 500 m</button>
+      <button type="button" aria-pressed="false">&lt; 1 km</button>
+    </div>
+  </div>
+  <button type="button">Clear</button>
+  <button type="button">Apply</button>
+</div>
+
+<div role="dialog" aria-modal="true" aria-label="Search by MRT/LRT" id="mrt" hidden>
+  <div class="line">
+    <button type="button" aria-expanded="true">DT Downtown Line</button>
+    <div>
+      <label><input type="checkbox"> All Downtown Line Stations</label>
+      <label><input type="checkbox"> DT1 Bukit Panjang</label>
+      <label><input type="checkbox"> DT2 Cashew</label>
+      <label><input type="checkbox"> DT3 Hillview</label>
+      <label><input type="checkbox"> DT5 Beauty World</label>
+      <label><input type="checkbox"> DT6 King Albert Park</label>
+      <label><input type="checkbox"> DT7 Sixth Avenue</label>
+      <label><input type="checkbox"> DT8 Tan Kah Kee</label>
+      <label><input type="checkbox"> DT9 Botanic Gardens</label>
+      <label><input type="checkbox"> DT10 Stevens</label>
+      <label><input type="checkbox"> DT11 Newton</label>
+      <label><input type="checkbox"> DT12 Little India</label>
+      <label><input type="checkbox"> DT13 Rochor</label>
+      <label><input type="checkbox"> DT14 Bugis</label>
+      <label><input type="checkbox"> DT15 Promenade</label>
+      <label><input type="checkbox"> DT16 Bayfront</label>
+    </div>
+  </div>
+  <div class="line">
+    <button type="button" aria-expanded="false" id="line-cc">CC Circle Line</button>
+    <div id="line-cc-body" hidden>
+      <label><input type="checkbox"> CC17 Caldecott</label>
+      <label><input type="checkbox"> CC19 Botanic Gardens</label>
+      <label><input type="checkbox"> CC20 Farrer Road</label>
+      <label><input type="checkbox"> CC21 Holland Village</label>
+      <label><input type="checkbox"> CC22 Buona Vista</label>
+      <label><input type="checkbox"> CC23 one-north</label>
+      <label><input type="checkbox"> CC24 Kent Ridge</label>
+      <label><input type="checkbox"> CC25 Haw Par Villa</label>
+      <label><input type="checkbox"> CC26 Pasir Panjang</label>
+      <label><input type="checkbox"> CC27 Labrador Park</label>
+      <label><input type="checkbox"> CC28 Telok Blangah</label>
+      <label><input type="checkbox"> CC29 HarbourFront</label>
+      <label><input type="checkbox"> CC15 Bishan</label>
+      <label><input type="checkbox"> CC16 Marymount</label>
+    </div>
+  </div>
+  <button type="button">Apply</button>
+</div>
+
+<main id="main" aria-busy="true">
+  <h1 id="count">Loading</h1>
+  <div id="chips"></div>
+  <div id="list"></div>
+  <nav aria-label="Pagination" id="pager"></nav>
+  <aside>
+    <h3>Recently viewed</h3>
+    <div class="recent-cards">
+      <div class="card"><a href="/listing/for-rent-old-viewed-11112222">Old viewed home</a> S$ 9,999 /mo</div>
+      <div class="card"><a href="/listing/for-rent-old-viewed-11113333">Older viewed home</a> S$ 8,888 /mo</div>
+      <div class="card"><a href="/listing/for-rent-old-viewed-11114444">Oldest viewed home</a> S$ 7,777 /mo</div>
+    </div>
+  </aside>
+</main>
+
+<script>
+(function () {
+  var TYPES = { N: 'Condo', H: 'HDB', L: 'Landed' };
+  var SUB = { N: 'Condominium', H: 'HDB Flat', L: 'Semi-Detached House' };
+  var STATIONS = { DT3: 'Hillview', DT5: 'Beauty World', DT6: 'King Albert Park', CC21: 'Holland Village', DT9: 'Botanic Gardens' };
+  var AGENTS = [['Alice Tan', 'Acme Realty Pte Ltd', '6591230001'], ['Bryan Lim', 'Harbour Property Network', '6581230002'], ['Chloe Ng', 'Orchid Realtors', '6591230003']];
+  var L = [];
+  // 30 landed, 10 condo, 4 hdb: prices 6,100..8,950; sizes 2,000..3,450; stations cycle.
+  var codes = ['DT3', 'DT5', 'DT6', 'CC21', 'DT9'];
+  for (var i = 0; i < 44; i++) {
+    var t = i < 30 ? 'L' : i < 40 ? 'N' : 'H';
+    L.push({ id: 25000000 + i, type: t, price: 6100 + (i % 30) * 95, size: 2000 + (i % 30) * 50, beds: 2 + (i % 4), baths: 1 + (i % 4),
+      mrt: codes[i % 5], mrtM: 250 + (i % 7) * 100, agent: AGENTS[i % 3] });
+  }
+  var q = new URLSearchParams(location.search);
+  if (q.has('beds')) { q.delete('beds'); history.replaceState(null, '', location.pathname + (q.toString() ? '?' + q : '')); }
+  if (q.get('open') === 'filters') document.getElementById('filters').hidden = false;
+  if (q.get('open') === 'mrt') document.getElementById('mrt').hidden = false;
+  if (q.get('challenge') === '1') { document.body.innerHTML = '<h1>Access denied</h1><p>Please verify you are a human.</p>'; return; }
+  function num(k) { var v = q.get(k); return v != null && /^\d+$/.test(v) ? Number(v) : null; }
+  var type = q.get('propertyTypeGroup'), minP = num('minPrice'), maxP = num('maxPrice'), minS = num('minSize'), maxS = num('maxSize');
+  var stations = q.getAll('mrtStations'), room = q.get('roomType'), page = num('page') || 1;
+  var hit = L.filter(function (x) {
+    if (type && x.type !== type) return false;
+    if (minP != null && x.price < minP) return false;
+    if (maxP != null && x.price > maxP) return false;
+    if (minS != null && x.size < minS) return false;
+    if (maxS != null && x.size > maxS) return false;
+    if (stations.length && stations.indexOf(x.mrt) === -1) return false;
+    if (room) return false;
+    return true;
+  });
+  var fmt = function (n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ','); };
+  var parts = [];
+  if (type && TYPES[type]) parts.push(TYPES[type]);
+  if (minP != null || maxP != null) parts.push('S$ ' + (minP != null ? fmt(minP) : '0') + ' - ' + (maxP != null ? fmt(maxP) : 'any'));
+  if (minS != null || maxS != null) parts.push((minS != null ? fmt(minS) : '0') + ' - ' + (maxS != null ? fmt(maxS) : 'any') + ' sqft');
+  stations.forEach(function (s) { if (STATIONS[s]) parts.push('near ' + s + ' ' + STATIONS[s] + ' MRT'); });
+  document.title = (parts.length ? parts.join(', ') + ' — ' : '') + 'Property for Rent in Singapore | Rentals fixture';
+  var chips = document.getElementById('chips');
+  parts.forEach(function (p) { var c = document.createElement('span'); c.className = 'chip'; c.textContent = p; chips.appendChild(c); });
+  setTimeout(function () {
+    document.getElementById('count').textContent = fmt(hit.length) + ' Properties for Rent';
+    var list = document.getElementById('list'), from = (page - 1) * 20, slice = hit.slice(from, from + 20);
+    slice.forEach(function (x, k) {
+      var card = document.createElement('div');
+      card.className = 'card';
+      var slug = (TYPES[x.type] + '-' + x.mrt).toLowerCase();
+      card.innerHTML = '<h3><a href="/listing/for-rent-' + slug + '-' + x.id + '?ref=search">' + SUB[x.type] + ' near ' + STATIONS[x.mrt] + ' #' + (x.id % 1000) + '</a></h3>' +
+        '<div class="price">S$ ' + fmt(x.price) + ' /mo</div>' +
+        '<ul class="specs"><li aria-label="' + x.beds + ' Beds">' + x.beds + '</li><li aria-label="' + x.baths + ' Baths">' + x.baths + '</li>' +
+        '<li>' + fmt(x.size) + ' sqft</li><li>S$ ' + (x.price / x.size).toFixed(2) + ' psf</li></ul>' +
+        '<div class="type">' + SUB[x.type] + '</div>' +
+        '<div class="mrt">' + x.mrt + ' ' + STATIONS[x.mrt] + ' MRT · ' + x.mrtM + ' m</div>' +
+        '<div class="agent-info"><span class="agent-name">' + x.agent[0] + '</span><span class="agency-name">' + x.agent[1] + '</span>' +
+        '<a href="https://wa.me/' + x.agent[2] + '?text=Hi">WhatsApp</a> <a href="tel:+' + x.agent[2] + '">+' + x.agent[2].slice(0, 2) + ' ' + x.agent[2].slice(2, 6) + ' ' + x.agent[2].slice(6) + '</a></div>' +
+        '<input type="text" aria-label="Note to agent" value="private-note-value">';
+      list.appendChild(card);
+    });
+    var pager = document.getElementById('pager'), last = from + 20 >= hit.length;
+    pager.innerHTML = '<a href="?page=' + Math.max(1, page - 1) + '">Previous</a> <span>Page ' + page + '</span> ' +
+      (last ? '<button type="button" disabled>Next</button>' : '<a href="?page=' + (page + 1) + '">Next</a>');
+    document.getElementById('main').setAttribute('aria-busy', 'false');
+  }, 40);
+  document.getElementById('mrt-distance').addEventListener('click', function () {
+    var b = document.getElementById('mrt-distance-body'); b.hidden = !b.hidden; this.setAttribute('aria-expanded', String(!b.hidden));
+  });
+})();
+</script>
+</body>
+</html>

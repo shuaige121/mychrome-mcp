@@ -112,6 +112,7 @@ test('a navigation observer refuses cancel and remains read-only and usable', as
 
 test('cancel preserves an earlier native failure and never cancels another session', async t => {
   const one = await open(t), two = await open(t);
+  await one.request({ op: '_fake', rearm: false }, { raw: true });   // TAKE8: a lost hold needs a re-arm that does not take
   await one.request({ op: '_inject', kind: 'tapDisabled', reason: 'timeout' }, { raw: true });
   const result = await one.cancel();
   assert.equal(result.takeover.abortedBy, 'tap_disabled');

@@ -14,6 +14,13 @@ export const CLAUDE_IN_CHROME_ID = 'fcoeoabgfenejglbffodgkkbkcdhcgfn';
 /** "ChatGPT — Control your browser with ChatGPT" (OpenAI; what ChatGPT and Codex use to drive Chrome), Web Store id, checked 2026-10-07. */
 export const CHATGPT_EXTENSION_ID = 'hehggadaopoacecdllhhajmbjkdcmajg';
 
+/** TEXT7: the one registry of MyChrome tools that send real input and of those that only read. The one-at-a-time sentence
+ * below names exactly these; src/index.js gives the read-only ones readOnlyHint (and no tool any other annotation). */
+export const INPUT_TOOL_NAMES = Object.freeze(['click', 'click_at', 'type_text', 'press_key', 'select_option', 'scroll', 'hover',
+  'upload_file', 'open_tab', 'close_tab', 'answer_dialog', 'site_flow']);
+export const READ_ONLY_TOOL_NAMES = Object.freeze(['list_tabs', 'read_page', 'screenshot']);
+export const TOOL_REGISTRY = Object.freeze({ input: INPUT_TOOL_NAMES, readOnly: READ_ONLY_TOOL_NAMES });
+
 const read = (p) => { try { return readFileSync(p, 'utf8'); } catch { return ''; } };
 const list = (p) => { try { return readdirSync(p); } catch { return []; } };
 
@@ -89,41 +96,47 @@ export function detectPeers({ home = os.homedir(), execPath = process.execPath }
 }
 
 /**
- * The server's instructions: which tool to use for which page, with what this user has, MyChrome last — except the
- * page the user has open or their own Chrome, which goes to MyChrome on that exact tab ahead of every route (ROUTE1).
- * Local files show a tool is present, never that it is connected or controls the window in front of the user.
- * Said once here instead of in every tool's description.
+ * The server's instructions: the page the user has open or their own Chrome goes to MyChrome on that exact tab ahead of
+ * every route (ROUTE1); every other page opens with open_tab and MyChrome picks its tier by code (TIER1: src/site-route.js
+ * openTier), so this text names no route. Local files show a tool is present,
+ * never that it is connected or controls the window in front of the user. Said once here instead of in every tool's
+ * description.
  */
-export function routingInstructions(p) {
-  const pwWhere = p.playwrightMcp.length ? `Playwright MCP (configured in ${p.playwrightMcp.join(' and ')})` : p.playwrightLib ? 'Playwright (found on this Mac; headless)' : 'Playwright headless';
-  const chromeExt = [p.claudeInChrome ? 'Claude in Chrome' : '', p.codexExtension ? 'the ChatGPT / Codex Chrome extension' : ''].filter(Boolean);
+/** TIER1 (owner 2026-11-29: 「在prompt层面应该就是 网页用mychome 执行启动，就完了，agent不需要知道那么多」): the one routing line,
+ * verbatim, in the place of ROUTE9's three (the site_route sentence, its preamble and the `use` line). */
+export const OPEN_TAB_SENTENCE = 'Open web pages with open_tab; MyChrome picks headless, a loaded tab or full takeover by itself.';
+/** CATALOG1 (docs/catalog1-design.md §8.1): the one sentence that teaches the catalog, right after the routing sentence. */
+export const SITE_FLOW_SENTENCE = 'Before searching or filtering a site, call site_flow catalog; what it lists goes in one site_flow apply call.';
+export function routingInstructions(p, registry = TOOL_REGISTRY) {
+  const names = (a) => a.length > 1 ? `${a.slice(0, -1).join(', ')} and ${a.at(-1)}` : a.join('');
+  const chromeExt = [p.claudeInChrome ? 'Claude in Chrome' : '', p.codexExtension ? 'the ChatGPT/Codex extension' : ''].filter(Boolean);
   const ext = [...chromeExt, p.playwrightExtension ? 'Playwright MCP in extension mode' : ''].filter(Boolean);
-  const seen = [chromeExt.length ? 'extension files found in a Chrome profile on this Mac' : '',
-    p.playwrightExtension ? 'Playwright MCP\'s --extension in an MCP client config' : ''].filter(Boolean).join('; ');
+  const seen = [chromeExt.length ? 'extension files on this Mac' : '', p.playwrightExtension ? '--extension in an MCP config' : ''].filter(Boolean).join('; ');
   const lines = [
-    'This server (MyChrome) drives the user\'s OWN Chrome with the real mouse and keyboard (it briefly takes them over). It is the fallback, not the first choice, for pages the user is not watching.',
     'If the user asks you to work on a page they already have open, to collaborate on their visible page, or to use their own Chrome, use MyChrome on that exact tab. This takes precedence over every route below.',
-    'Route each page to the first tool that fits and that you actually have in this session:',
-    '1. Public page or API → WebFetch, curl or the API.',
-    `2. JavaScript page that needs no login → ${pwWhere}.`,
-    p.devtoolsMcp.length ? `   Debugging the user's own web app → Chrome DevTools MCP (configured in ${p.devtoolsMcp.join(' and ')}).` : '',
-    ext.length ? `3. Needs the user's logged-in browser and an extension is fine → ${ext.join(' or ')} (${seen}; not verified to be connected in this session, ` +
-      'and they act in their own browser context, not necessarily the window in front of the user).' : '',
-    `${ext.length ? 4 : 3}. Otherwise → MyChrome: the site blocks automation (403/429, a challenge page, a bot-blocking login wall), the page needs the user's login, ` +
-      'you work on a page the user has open, the user asks for their Chrome, or the tools above failed or are not in this session. open_tab with `why` returns the page read (read_page again for more or changes); then the action tools.',
+    OPEN_TAB_SENTENCE,   // TIER1: in the place of ROUTE9's three routing lines, after the clause (ROUTE1: the clause first)
+    SITE_FLOW_SENTENCE,
+    p.devtoolsMcp.length ? `Web app debugging → Chrome DevTools MCP (configured in ${names(p.devtoolsMcp)}).` : '',
+    ext.length ? `Also here: ${ext.join(' or ')} (${seen}; not verified connected; ` +
+      'they act in their own browser context, not necessarily the user\'s front window).' : '',
     'A CAPTCHA or bot check is the user\'s: MyChrome stops (site_blocked); call wait_for_user. Never solve it or switch tools to get around it.',
-    'A field only the user should fill (a password, a one-time code, details you were not given): instead of asking in chat, call wait_for_user ' +
-      'with `field` (its number) and `reason`; the field is highlighted for them and the call returns once they press Return in it.',
-    'Using it: read_page gives numbered elements ([12]) within a token budget — click/type_text/select_option take those numbers; ' +
-      'for a multi-step job call task_plan ONCE for the whole job; when an element has no number, screenshot then click_at.',
-    'list_tabs and read_page do not take the input lock. A new agent can discover and read existing authorized tabs while another agent works; mine:true only filters discovery. Physical input and opening tabs still queue. ' +
-      'Do not treat another agent\'s ownership label as a read prohibition; do not close or modify its tab without a handoff.',
-    'A task_plan keeps ONE continuous takeover across actions and reading. When a supported host provides a verified conversation binding, the sidebar mirrors its existing visible assistant messages; check task_plan\'s stream status. Do not generate extra notes or guessed completion checklists. ' +
-      'Call done:true only after the whole job finishes or is abandoned, never between steps. Standalone actions give control back after each call. Esc pressed twice returns user_cancelled: ' +
-      'ask the user, do not retry. Waits for the user or for another agent (one mouse; calls queue) happen inside the call: do not retry those yourself.',
-    'If MyChrome cannot act on the page the user needs, keep that page requirement and report the blocker; screenshot + click_at is for an element with no number, ' +
-      'not for a focus refusal, a user stop or a site challenge. Never switch browser tools to get around any of those. computer use can see browsers but not click in them.',
-    'A failure about a macOS permission or Chrome\'s Apple Events switch is one-time setup: ask the user to run `mychrome-mcp doctor` in a terminal, which says what to click.',
+    // WORDING1 (owner 2026-11-22): a step the user asked for is the agent's to click; only secrets and challenges are the user's.
+    'When the user explicitly asked for a confirm, submit, purchase or payment, click it yourself, not wait_for_user. ' +
+      'Passwords, one-time codes and private fields stay the user\'s: instead of asking in chat, call wait_for_user with `field`.',
+    // SMALL5 goal 2 (batch-5 item 5: parallel input calls in one message). The read-only three take neither the input lock
+    // nor this connection's write queue (src/index.js: withInputLock / ORDINARY_WRITES; test/multi-agent-read.test.mjs).
+    `Send input calls (${registry.input.join(', ')}) one at a time ` +
+      `and read each receipt before the next; read-only calls (${registry.readOnly.join(', ')}) may run in parallel. ` +
+      'No input lock: you may read another agent\'s tabs, but not close or modify them without a handoff.',
+    'Call task_plan ONCE per multi-step job; done:true only when it ends or is abandoned, never between steps. ' +
+      'Input takes over at once; Esc pressed twice returns user_cancelled: ask the user, do not retry.',
+    // BREAKER1: the failed reply's 下一步 line (src/receipt.js) and the repeat breaker (src/repeat-breaker.js).
+    'Follow the 下一步 line of a failed reply; the same call failing the same way 3 times is refused (repeat_blocked).',
+    'If MyChrome cannot act on the page the user needs, keep that page requirement and report the blocker; screenshot + click_at is only for an element with no number. ' +
+      // WORDING1: a blocker that is not a Chrome window (a system dialog, another app) is computer use's to look at and click.
+      'Never switch browser tools to get around a focus refusal, a user stop or a site challenge; computer use cannot click in browsers ' +
+      'but may screenshot and click a blocking non-Chrome window (macOS system dialog, other app), then return to MyChrome.',
+    'A macOS permission or Chrome\'s Apple Events switch is one-time setup: ask the user to run `mychrome-mcp doctor` in a terminal.',
   ];
   return lines.filter(Boolean).join('\n');
 }

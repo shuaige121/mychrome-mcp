@@ -267,6 +267,8 @@ test('actual native dialog walker keeps bounded failure points and read order wi
     const timeout=exact(text,'    @discardableResult\n    func AXUIElementSetMessagingTimeout(',4);
     const attribute=exact(text,'    func AXUIElementCopyAttributeValue(',4);
     const prompt=exact(text,'static func promptText(');
+    // DIALOGDIAG1: native_dialog_final's look at its candidate (AXSize; a sheet's AXSubrole), outside `around`.
+    const look=exact(text,'func axDialogCandidateLook(');
     const catchLines=command.match(/^    } catch let e as DialogFailure \{ emit\(e.json\) \}\n    catch \{ emit\(DialogFailure\(code: "dialog_probe_unknown", stage: "dialog_inspect"[^\n]+$/m)?.[0];
     assert.ok(catchLines,'Exact production CLI typed/untyped catch boundary');
     const code=String.raw`import Foundation
@@ -294,6 +296,17 @@ struct ProcessInfo {
 let kAXWindowsAttribute = "AXWindows", kAXSubroleAttribute = "AXSubrole", kAXStandardWindowSubrole = "AXStandardWindow"
 let kAXRoleAttribute = "AXRole", kAXButtonRole = "AXButton", kAXTitleAttribute = "AXTitle", kAXDescriptionAttribute = "AXDescription"
 let kAXStaticTextRole = "AXStaticText", kAXValueAttribute = "AXValue", kAXTextFieldRole = "AXTextField", kAXTextAreaRole = "AXTextArea", kAXChildrenAttribute = "AXChildren"
+// DIALOGDIAG1: the candidate's AXSize, an AXValue double ("sized" scenarios carry one).
+let kAXSizeAttribute = "AXSize"
+final class AXValue { let size: CGSize; init(_ size: CGSize) { self.size = size } }
+enum AXValueType { case cgPoint, cgSize }
+func CFGetTypeID(_ value: AnyObject) -> Int { value is AXValue ? 4 : 0 }
+func AXValueGetTypeID() -> Int { 4 }
+func AXValueGetType(_ v: AXValue) -> AXValueType { .cgSize }
+func AXValueGetValue(_ v: AXValue, _ type: AXValueType, _ out: UnsafeMutableRawPointer) -> Bool {
+    guard type == .cgSize else { return false }
+    out.assumingMemoryBound(to: CGSize.self).pointee = v.size; return true
+}
 final class AXUIElement {
     let name: String
     var attrs: [String: Any]
@@ -324,6 +337,10 @@ case "text_value": text.attrs["AXValue"] = 7
 case "children_shape": dialog.attrs["AXChildren"] = "PRIVATE_CHILDREN"
 case "no_buttons": dialog.attrs["AXChildren"] = [text]
 case "dialog_title": dialog.attrs["AXTitle"] = 7
+case "no_buttons_sized": dialog.attrs["AXChildren"] = [text]; dialog.attrs["AXSize"] = AXValue(CGSize(width: 260, height: 90))
+case "no_buttons_sheet":
+    dialog.attrs["AXChildren"] = [text]; dialog.attrs["AXSubrole"] = nil; dialog.attrs["AXSize"] = AXValue(CGSize(width: 1000, height: 700))
+    standard.attrs["AXSheets"] = [dialog]; app.attrs["AXWindows"] = [standard]
 case "transient_windows": transientLeft = 2
 case "transient_none": app.attrs["AXWindows"] = [standard]; transientLeft = 1
 case "transient_ambiguous": app.attrs["AXWindows"] = [dialog, AXUIElement("second", ["AXSubrole": "AXDialog"])]; transientLeft = 1
@@ -364,6 +381,7 @@ struct PageDialog {
     let title: String, texts: [String], buttons: [(String, AXUIElement)], fields: [AXUIElement]
     let window: AXUIElement, descriptor: [String]
     var templateComplete = true
+    var candidate: DialogFailure.Candidate? = nil
 }
 enum ChromeNative { ${prompt} }
 final class Probe {
@@ -385,9 +403,12 @@ ${retryFacts}
     func axIsChromeTranslationBubble(_ e: AXUIElement) -> Bool { events.append("translation:" + e.name); return false }
     // PERM1: the permission-prompt exclusion is exercised by test/perm-prompt.test.mjs; inert here (no event).
     func axIsChromePermissionPrompt(_ e: AXUIElement, pid: pid_t) -> Bool { false }
+    // TOOLTIP1: the passive-window exclusion is exercised by test/tooltip1.test.mjs and test/tooltip2.test.mjs; inert here (no event).
+    func axIsPassiveChromeWindow(_ w: AXUIElement, subrole: String, until scanDeadline: Date, failing why: inout DialogFailure.Candidate.PassiveFail?) -> Bool { false }
     func axRetryPause(until deadline: Date) { events.append("pause"); clock += scenario == "transient_deadline" ? 5 : 0.05
         if scenario == "transient_probe_deadline" { uptime = 5 } }
 ${walker}
+${look}
 }
 var output: [String: Any] = [:]
 let probe = Probe()
@@ -410,7 +431,7 @@ output["events"] = events
 output["firstFailure"] = probe.firstFailure == nil ? "absent" : (probe.firstFailure is Halt ? "Halt" : "DialogFailure")
 print(String(data: try! JSONSerialization.data(withJSONObject: output, options: [.sortedKeys]), encoding: .utf8)!)
 `;
-    for(const fragment of [failure,walker,check,around,inspect,retryFacts,timeout,attribute,prompt,catchLines])
+    for(const fragment of [failure,walker,check,around,inspect,retryFacts,timeout,attribute,prompt,look,catchLines])
       assert.equal(code.split(fragment).length,2,'actual source fragment appears byte-for-byte once');
     assert.deepEqual([...code.matchAll(/^import (\w+)/gm)].map(x=>x[1]),['Foundation']);
     assert.doesNotMatch(code,/@_silgen_name|\b(?:NSWorkspace|NSRunningApplication|SBApplication|CGWindowListCopyWindowInfo|Process|Thread|FileHandle)\b|\b(?:sleep|usleep|kill|system|sendEvent)\s*\(/);
@@ -432,7 +453,7 @@ print(String(data: try! JSONSerialization.data(withJSONObject: output, options: 
     windows_shape:'native_windows_shape',windows_limit:'native_windows_shape',subrole_shape:'native_subrole_shape',sheets_shape:'native_sheets_shape',sheets_limit:'native_sheets_shape',
     role_shape:'native_walk_guard',walk_depth:'native_walk_guard',walk_count:'native_walk_guard',button_title:'native_button_title',button_label:'native_button_label',
     text_value:'native_text_value',children_read:'native_children_read',children_shape:'native_children_read',no_buttons:'native_dialog_final',dialog_title:'native_dialog_final',
-    final_deadline:'native_dialog_final',cli_other:'cli_inspect_catch',
+    final_deadline:'native_dialog_final',no_buttons_sized:'native_dialog_final',no_buttons_sheet:'native_dialog_final',cli_other:'cli_inspect_catch',
     vanished_persistent:'native_attribute_read',transient_deadline:'native_attribute_deadline'};
   // NAT-RETRY: transient AX statuses rescan the whole window list; [open, buttons, pauses].
   const recovered={transient_windows:[true,1,2],transient_none:[false,0,1],transient_walk:[true,1,1],transient_children:[true,1,1],vanished_then_gone:[false,0,1]};
@@ -448,6 +469,7 @@ print(String(data: try! JSONSerialization.data(withJSONObject: output, options: 
       if(old) {
         const prior=JSON.parse(invoke(old,[scenario],'baseline-'+scenario));
         const behavior={...value};delete behavior.dialogProbePoint;
+        for(const k of ['dialogFinalReason','dialogCandSubrole','dialogCandSize','dialogCandRoles','dialogAmbiguity','dialogCounts']) delete behavior[k];
         assert.deepEqual(behavior,prior,`${scenario}: same error/result, firstFailure and exact ordered reads/checks`);
       }
       if(expected[scenario]) {
@@ -479,6 +501,21 @@ print(String(data: try! JSONSerialization.data(withJSONObject: output, options: 
         assert.equal(value.events.filter(x=>x==='pause').length,1);}
       if(scenario==='transient_stop') {assert.equal(value.error,'terminated');assert.equal(value.firstFailure,'Halt');assert.equal(value.events.filter(x=>x==='pause').length,1);}
       if(['attribute_missing','children_read','healthy'].includes(scenario)) {assert.equal(Object.hasOwn(value,'axRetries'),false,scenario);assert.equal(value.events.includes('pause'),false,scenario);}
+      // DIALOGDIAG1: native_dialog_final names its check and the candidate; dialog_ambiguous at inspect is "candidates"; nothing
+      // else carries these facts, and only native_dialog_final reads AXSize (never past the deadline).
+      const diag=Object.fromEntries(['dialogFinalReason','dialogCandSubrole','dialogCandSize','dialogCandRoles','dialogAmbiguity','dialogCounts']
+        .filter(k=>Object.hasOwn(value,k)).map(k=>[k,value[k]]));
+      const expectedDiag={
+        no_buttons:{dialogFinalReason:'no_buttons',dialogCandSubrole:'AXDialog',dialogCandSize:'unknown',dialogCandRoles:'b0t1f0e2'},
+        dialog_title:{dialogFinalReason:'no_title',dialogCandSubrole:'AXDialog',dialogCandSize:'unknown',dialogCandRoles:'b1t1f0e3'},
+        final_deadline:{dialogFinalReason:'deadline',dialogCandSubrole:'AXDialog',dialogCandSize:'unknown',dialogCandRoles:'b1t1f0e3'},
+        no_buttons_sized:{dialogFinalReason:'no_buttons',dialogCandSubrole:'AXDialog',dialogCandSize:'small',dialogCandRoles:'b0t1f0e2'},
+        no_buttons_sheet:{dialogFinalReason:'no_buttons',dialogCandSubrole:'none',dialogCandSize:'large',dialogCandRoles:'b0t1f0e2'},
+        ambiguous:{dialogAmbiguity:'candidates'},transient_ambiguous:{dialogAmbiguity:'candidates'}}[scenario]??{};
+      assert.deepEqual(diag,expectedDiag,`${scenario}: DIALOGDIAG1 facts`);
+      const sizeReads=value.events.filter(x=>x==='read:dialog:AXSize').length;
+      assert.equal(sizeReads,['no_buttons','dialog_title','no_buttons_sized','no_buttons_sheet'].includes(scenario)?1:0,`${scenario}: AXSize reads`);
+      if(scenario==='no_buttons_sheet') assert.equal(value.events.filter(x=>x==='read:dialog:AXSubrole').length,1,'the sheet\'s subrole read once, by the look');
       assert.doesNotMatch(JSON.stringify(value),/PRIVATE_/);
       receipt.cases.push({scenario,point:value.dialogProbePoint??null,eventCount:value.events.length,eventsSha256:sha(JSON.stringify(value.events)),baselineCompared:!!old});
     }

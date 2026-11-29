@@ -272,6 +272,8 @@ await test('actual public MCP and registry projection preserve selected IDs/URL 
       sessionError:r=>Object.assign(new BridgeError(r.error,'safe native refusal'),{reply:r})});
     const parts=[tabs.slice(nrStart,nrEnd),actual('registerTab',tabs),actual('nativeWrite',bridge),actual('newWindow',bridge),
       ...['geometryTarget','geometryKey','sameGeometryBounds','invalidateGeometry','acceptGeometryResult','observeGeometryFailure','actionReturnFocus','openTabFocusSelection','validateOpenTabArgs','registerSettled','openAndRegister','openTabTool','openTabRun','openTabAttach','nativeMutation','callToolInner','progressFor','callTool'].map(n=>actual(n)),
+      // TAKE8: the omitted-tab resolution (index.js withCurrentPage) is stubbed in this capsule (test/take8.test.mjs covers it).
+      'async function withCurrentPage(_name,args){return args;}',
       'B.newWindow=newWindow; globalThis.callToolRun=req=>callToolInner(req.params.name,req.params.arguments,{},async()=>" "); globalThis.invoke=callTool;'];
     const capsule=parts.join('\n');fs.writeFileSync(path.join(h.dir,'actual-public-projection.js'),capsule,{flag:'wx'});vm.runInContext(capsule,context);
     const accepted=h.context();h.collector.markDispatched(accepted);

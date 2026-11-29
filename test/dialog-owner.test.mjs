@@ -83,7 +83,8 @@ function fieldHarness(probe) {
       chromeInfo: async () => null,
     } });
   vm.runInContext([source.match(/^const HANDOFF_NEXT\b.*$/m)[0], source.match(/^function blockToken\b.*$/m)[0],
-    ...['clearBlock', 'notDone', 'disarmAsk', 'waitForFieldObserved'].map(production)].join('\n'), c);
+    // napUntilContinued (CONT7-CORE): the poll's wait between page checks; with no continuation entry it is the plain sleep.
+    ...['clearBlock', 'notDone', 'disarmAsk', 'napUntilContinued', 'waitForFieldObserved'].map(production)].join('\n'), c);
   c.ASK_POLL_MS = 700;
   const wait = () => c.waitForFieldObserved({ tabId: 5, startUrl: 'https://fixture.test/', field: 3, why: 'code',
     ask: { token: 'ask', alertToken: 'a', done: false }, ms: 10_000, t0: 1000, waitStartedAt: 1000 }, null);

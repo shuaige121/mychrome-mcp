@@ -2,7 +2,7 @@
 
 **你的 Chrome，随时多一双手。**
 
-MyChrome 是本机运行的 MCP server，带原生 macOS app。它让 Codex、Claude Code 和其他本机 stdio MCP 客户端在你正在使用的 Google Chrome 中操作，沿用现有标签页、已登录账号及真实鼠标和键盘。
+MyChrome 是本机运行的 MCP server，带原生 macOS app。它让 Codex、Claude Code 和其他本机 stdio MCP 客户端在你正在使用的 Google Chrome 中操作，沿用现有标签页和已登录账号，默认使用真实鼠标和键盘。
 
 [产品网站](https://shuaige121.github.io/mychrome-mcp/zh/) · [开始使用](https://shuaige121.github.io/mychrome-mcp/zh/getting-started.html) · [常见问题](https://shuaige121.github.io/mychrome-mcp/zh/faq.html) · [English](README.md)
 
@@ -12,11 +12,11 @@ MyChrome 是本机运行的 MCP server，带原生 macOS app。它让 Codex、Cl
 <p align="center"><sub>22 秒动图：产品界面渲染与动画重建，示例内容，未实际发布。<br><a href="https://shuaige121.github.io/mychrome-mcp/zh/#film">在网站观看 38 秒完整短片</a></sub></p>
 
 
-## 什么时候使用 MyChrome，什么时候使用其他浏览器工具
+## 助手怎样打开网页
 
-- **公开页面和 API。** 公开信息优先使用 API 或 web fetch。
-- **无需登录的 JavaScript 页面。** 页面不需要你的登录会话时，优先使用 headless Playwright。
-- **你自己的 Chrome、登录状态或共享页面。** 任务需要现有标签页、已登录账号，或你与助手正在协作的同一页面时，使用 MyChrome。
+- **打开网页。** MyChrome 的指令要求助手用 `open_tab` 打开网页，每个页面怎样打开由 MyChrome 决定。默认设置下，每个页面都在你的 Chrome 中打开，并短暂接管鼠标和键盘。
+- **可选的后台浏览器。** 默认关闭。开启后，不在 MyChrome 网站名单上的页面可以在单独的无界面（headless）Google Chrome 中打开。它使用你 Mac 上已安装的 Google Chrome，不占用你的屏幕、鼠标和键盘，也不使用你的 Chrome profile、Cookie 或登录状态。尚未在真实网站上验证。
+- **你自己的 Chrome、登录状态或共享页面。** 你让助手处理已打开的页面或你自己的 Chrome 时，MyChrome 的指令会要求它使用那个确切的标签页。
 - **限制自动化访问的网站。** 能否完成取决于网站、账号权限和当前页面。遇到 CAPTCHA 或机器人检查时，MyChrome 停止并交给你处理，不会代为解决；遇到拒绝访问或限流，助手应停止并报告。
 
 ## 怎样配合
@@ -24,9 +24,7 @@ MyChrome 是本机运行的 MCP server，带原生 macOS app。它让 Codex、Cl
 1. 照常浏览，沿用现有标签页和已登录账号。
 2. 在原 AI 对话中用标题或 URL 指明页面及目标。助手先读取页面，在授权范围内操作并核对结果。
 3. 密码、验证码或其他个人步骤由你接手。
-4. 在原对话中明确说“继续”；助手应重新读取页面再继续。
-
-是否继续由助手遵守交接指令；MyChrome 不强制执行跨客户端的继续授权检查。
+4. 在 MyChrome 中点“继续”，或在 AI 客户端的确认对话框中同意。在此之前，MyChrome 拒绝在该标签页输入；只在对话中回复不算。助手重新读取页面后再继续。
 
 ## 请求示例
 
@@ -54,17 +52,25 @@ MyChrome 是本机运行的 MCP server，带原生 macOS app。它让 Codex、Cl
 
 MyChrome 在它所控制的 Chrome 所在的 Mac 上运行。AI 客户端通过自己的账号提供模型访问，可能产生该客户端的费用或订阅费用。
 
-## 0.15.0 新增
+## 0.16.0 新增
 
-- **Claude Code 对话镜像。** 0.15.0 中，连接 MyChrome 的终端 Claude Code 会话会显示为只读镜像，包含连接后的提问和 Claude 回复文字。接管期间，侧栏显示 Claude 回复文字，不显示思考、工具调用或工具结果。你仍在终端回复，MyChrome 不会向终端输入。镜像文字仅保留在内存中，不写入日志或文件。默认开启；在 MCP server 环境中设置 `CHROME_BRIDGE_CLAUDE_FEED=0` 并重新连接 MCP 客户端即可关闭。
+- **只用 `open_tab` 打开页面。** 助手只需提供 URL 即可打开页面，说明原因的参数改为可选。单独的 `site_route` 工具已移除；旧提示词调用它时，会收到指向 `open_tab` 的简短回复。
 
-- **焦点处理。** 0.15.0 中，Google Chrome 不在前台时，MyChrome 会在操作前将它带到前台，根据指针落点及每次按键前检查的页面键盘焦点判断。如果仍不能操作，会及时返回，说明此前前台是什么以及是否已发送操作。
+- **可选的后台浏览器，默认关闭。** 在 MCP server 环境中设置 `CHROME_BRIDGE_HEADLESS=1`，或在 MyChrome 的设置文件中写入 `"headless": true` 后，不在 MyChrome 网站名单上的页面可以在它自己的后台浏览器中打开，而不是在你的 Chrome 窗口中。后台浏览器是你 Mac 上已安装的 Google Chrome 的一个单独的无界面（headless）副本，不占用你的屏幕、鼠标和键盘，也接触不到你的 Chrome profile、Cookie 和登录状态。连按两次 Esc 不能停止后台页面中的操作，暂停控件可以。后台浏览器没有伪装，部分网站起初会拒绝它。尚未在真实网站上验证。
 
-- **文字识别等待有时限。** 0.15.0 中，如果文字识别较慢，截图会在识别启动约 8 秒后返回，包含图像及文字尚未就绪的说明。后台预热启动前会检查是否正在输入；检测到输入时会推迟启动。
+- **可选的脚本输入，默认关闭。** 设置 `CHROME_BRIDGE_INPUT_LANE=auto` 后，不在反自动化名单上的网站，其下拉框和文本框改用页面脚本填写，不接管你的鼠标和键盘。名单内网站、提交步骤和私密字段仍用真实输入。遇到 403 或人机验证时，该网站暂停 16 分钟并改用真实输入。尚未在真实 Chrome 中试用。
 
-- **使用你已经打开的页面。** 0.15.0 中，当你让助手处理已打开的页面或自己的 Google Chrome 时，MyChrome 的指令会要求它优先使用那个确切标签页，再考虑其他浏览器工具。请重新连接 MCP 客户端以接收新指令。
+- **交接后在 MyChrome 中点“继续”。** 助手把页面交给你之后，在你于 MyChrome 中点“继续”或在 AI 客户端的确认对话框中同意之前，MyChrome 拒绝在该标签页输入；只在对话中回复不算。之后助手先重新读取页面再继续。
 
-- **MyChrome 使用你的语言。** 0.15.0 中，MyChrome 的窗口和通知跟随 Mac 的语言（英文或中文），也可在菜单栏面板的设置中选择界面语言；接管卡片及侧栏同样跟随。也可设置 `CHROME_BRIDGE_UI_LANG=en|zh`；面向助手的工具文字不变。
+- **接管会自动交还。** 助手 2 分钟内没有调用 MyChrome，或一次接管已持续 30 分钟时，MyChrome 交还鼠标和键盘。任务保留，在下一步继续。
+
+- **更少卡住。** 同一种失败连续三次后，再次调用会被拒绝；失败回复会说明下一步怎么做。Chrome 不响应时，读取页面会在几秒内返回页面截图，或明确停止。
+
+- **更清楚地处理遮挡。** 悬停提示、建议列表和 Chrome 自身的小窗口不再阻止读取页面。其他 App 的窗口或 macOS 提示挡住某一步时，MyChrome 交还输入，并说明挡住的是什么，不包含其中的文字。
+
+- **网站目录。** 新的 `site_flow` 工具在本机保存网站的筛选项目录，用一次调用应用已核实的网址筛选，并报告网站显示的结果数和实际读取的数量。它取代 MCP `routines` 工具；网站流程页面不变。
+
+更新已有的源码目录后，请运行 `npm run build` 重新编译原生辅助程序。完整说明见[更新记录](docs/release/CHANGELOG.md)。
 
 ## 开始使用
 

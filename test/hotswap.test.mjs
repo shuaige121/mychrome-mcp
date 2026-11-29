@@ -4,7 +4,8 @@
  * bin/ and a temporary HOME: nothing here reaches Chrome, the screen, the keyboard or the mouse.
  *
  * The client keeps its connection and hears tools/list_changed; the session's tabs stay over a swap.
- * Passive sweeps without an owned native Session retain tabs, including at session end.
+ * Sweeps close through a monitored native Session after a read-only native identity (SWEEP1); these fake helpers
+ * give none, so a sweep retains the tabs (deferred, not_sent, no Session), including at session end.
  * A call under way, a job in progress or new code that does not load: no
  * swap; a worker that dies is started again and its call answered with an error to retry. */
 import './isolate-settings.mjs';
@@ -76,14 +77,24 @@ function servers() {
     .filter(j => j && alive(j.pid));
 }
 const closes = () => { try { return fs.readFileSync(path.join(fake, 'chromectl.log'), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l)).filter(a => a[0] === 'close').map(a => Number(a[1])); } catch { return []; } };
+const sessions = () => { try { return fs.readFileSync(path.join(fake, 'cgevent.log'), 'utf8').split('\n').filter(l => l.startsWith('["session"')).length; } catch { return 0; } };
 function retainedWithoutSession(tabId, exitingPid) {
-  // Exercise the actual passive sweep/defaultDeps against this copy's fake
-  // helpers. A retained record alone would not prove the sweep ran.
+  // Exercise the actual sweep/defaultDeps against this copy's fake helpers. A retained record alone would not prove
+  // the sweep ran. SWEEP1: the fake chromectl gives no native identity, so the close is deferred before any Session.
   const module = path.join(copy, 'src', 'tabs.js');
+  const sessionsBefore = sessions();
   const script = `const T = await import(${JSON.stringify(module)}); console.log(JSON.stringify(await T.sweepTabs({ exitingPid: ${exitingPid} })));`;
-  const result = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', script], { env: ENV, encoding: 'utf8' }));
-  assert.deepEqual(result.closed, []); assert.deepEqual(result.blocked, []);
-  assert.ok(result.deferred?.some(r => r.tabId === tabId && r.reason === 'native_session_required'), JSON.stringify(result));
+  // The servers' own sweeps hold the input lock briefly too (SWEEP1's reservation): a sweep that met it does nothing
+  // that round (not quiet). Sweep again until one ran; none may close anything.
+  let result;
+  for (let i = 0; i < 20; i++) {
+    result = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', script], { env: ENV, encoding: 'utf8' }));
+    assert.deepEqual(result.closed, []); assert.deepEqual(result.blocked, []);
+    if (result.deferred?.length) break;
+    spawnSync('/bin/sleep', ['0.2']);
+  }
+  assert.ok(result.deferred?.some(r => r.tabId === tabId && r.reason === 'native_target_unknown' && r.inputDelivery === 'not_sent'), JSON.stringify(result));
+  assert.equal(sessions(), sessionsBefore, 'no helper Session without a native identity');
   assert.equal(closes().includes(tabId), false, 'a passive sweep must not use the old direct close CLI');
   assert.ok(JSON.parse(fs.readFileSync(path.join(fake, 'tabs.json'), 'utf8')).tabs.some(t => t.id === tabId));
   const record = JSON.parse(fs.readFileSync(path.join(TABS, `${tabId}.json`), 'utf8'));
@@ -103,7 +114,7 @@ function record(tabId, ownerPid, url) {
   fs.mkdirSync(TABS, { recursive: true });
   const now = Date.now();
   fs.writeFileSync(path.join(TABS, `${tabId}.json`), JSON.stringify({ tabId, ownerPid, windowId: 7, expectedUrl: url, openedAt: now,
-    lastUsed: now, agentDoneAt: now, takenOver: false, closeBlocked: false, agentName: 'swap-test' }));
+    lastUsed: now, agentDoneAt: now, takenOver: false, closeBlocked: false, inputTracked: true, agentName: 'swap-test' }));   // as registerTab writes it (SWEEP1 r0)
 }
 async function connect(env = ENV) {
   const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(copy, 'src', 'index.js')], env, stderr: 'pipe' });
@@ -125,7 +136,7 @@ try {
   assert.equal(ppidOf(w1.pid), L, 'the worker is not the launcher\'s child');
   assert.ok(execFileSync('/bin/ps', ['-o', 'command=', '-p', String(L)], { encoding: 'utf8' }).includes(path.join(copy, 'src', 'index.js')));
   assert.equal(servers().length, 1, 'the launcher reports as a server of its own');
-  assert.equal((await s.client.listTools()).tools.length, 19);
+  assert.equal((await s.client.listTools()).tools.length, 19);   // TIER1: site_route retired (ROUTE9 made it 20)
   // The session's tab (registered to the launcher) and an orphan retained by a passive sweep without a native Session.
   const gone = spawnSync('/usr/bin/true').pid;
   record(10, L, 'https://a.test/');
@@ -139,7 +150,7 @@ try {
   const w2 = await until(() => servers().find(j => j.pid !== w1.pid && j.launcher === L), 15_000, 'the new worker');
   await until(() => !alive(w1.pid), 5000, 'the old worker gone');
   await until(() => s.changed() >= 1, 5000, 'tools/list_changed');
-  assert.equal((await s.client.listTools()).tools.length, 19);
+  assert.equal((await s.client.listTools()).tools.length, 19);   // TIER1: site_route retired (ROUTE9 made it 20)
   const after = text(await s.client.callTool({ name: 'list_tabs', arguments: {} }));
   retainedWithoutSession(11, gone);
   assert.ok(!closes().includes(10), 'the session\'s tab was closed by the swap');
@@ -163,7 +174,7 @@ try {
   ok('a call under way: answered by the worker that had it; the swap comes after');
 
   // A whole job keeps its worker even across a long reasoning gap; only done permits a swap.
-  await s.client.callTool({ name: 'task_plan', arguments: { task: 'swap test', steps: ['one', 'two'], estimate_minutes: 1 } });
+  await s.client.callTool({ name: 'task_plan', arguments: { task: 'swap test', steps: ['one', 'two'], estimate_minutes: 1, return_focus: 'origin' } });
   update();
   await sleep(3200);
   assert.equal(servers().find(j => j.launcher === L).pid, w3.pid, 'swapped in the middle of a job');
@@ -177,7 +188,7 @@ try {
   await until(() => /new code does not load/.test(s.stderr()), 30_000, 'the failed look at the new code');
   await sleep(800);
   assert.equal(servers().find(j => j.launcher === L).pid, w4.pid, 'swapped to code that does not load');
-  assert.equal((await s.client.listTools()).tools.length, 19);
+  assert.equal((await s.client.listTools()).tools.length, 19);   // TIER1: site_route retired (ROUTE9 made it 20)
   unbreak();
   const w5 = await until(() => servers().find(j => j.pid !== w4.pid && j.launcher === L), 30_000, 'the swap once fixed');
   ok('new code that does not load: the old worker keeps serving (said on stderr); fixed: swapped');
@@ -191,7 +202,7 @@ try {
   assert.ok(d.e && /意外退出/.test(String(d.e.message)), `the call of a worker that died: ${JSON.stringify(d.r || String(d.e))}`);
   setTabs({ tabs: [{ id: 10, url: 'https://a.test/', title: 'A' }] });
   await until(() => servers().find(j => j.pid !== w5.pid && j.launcher === L), 10_000, 'a worker again');
-  assert.equal((await s.client.listTools()).tools.length, 19);
+  assert.equal((await s.client.listTools()).tools.length, 19);   // TIER1: site_route retired (ROUTE9 made it 20)
   assert.ok(!closes().includes(10), 'the session\'s tab closed when a worker died');
   ok('a worker that dies: its call answered with an error to retry, a new worker, the session\'s tab kept');
 
@@ -229,7 +240,7 @@ try {
   update();
   await until(() => /ended while asked to hand over/.test(t.stderr()), 20_000, 'the worker ending while asked');
   await until(() => servers().find(j => j.pid !== d1.pid && j.launcher === d1.launcher), 10_000, 'a worker again');
-  assert.equal((await t.client.listTools()).tools.length, 19);
+  assert.equal((await t.client.listTools()).tools.length, 19);   // TIER1: site_route retired (ROUTE9 made it 20)
   await t.client.close();
   await until(() => !alive(d1.launcher), 15_000, 'its launcher gone');
   ok('a worker that ends while asked to hand over: another one starts, the session goes on');
@@ -279,7 +290,8 @@ try {
   Object.assign(process.env, { CHROME_BRIDGE_LOCK: path.join(tmp, 'unit', 'lock', 'input.lock'), CHROME_BRIDGE_TAB_DIR: path.join(tmp, 'unit', 'tabs'),
     CHROME_BRIDGE_AGENT_STATE: path.join(tmp, 'unit', 'agent-window.json'), CHROME_BRIDGE_MENUBAR: '0', CHROME_BRIDGE_NOTIFY: '0', CHROME_BRIDGE_HABITS: 'off' });
   const idx = await import('../src/index.js');
-  const carry = { routines: { version: 1, entries: [] }, ledger: { tabs: [[10, { tabId: 10, state: 'user_viewing', url: 'https://a.test/', helped: { since: 1, until: 2 }, newsSeq: 3 }]], seq: 3, reportedSeq: 2 },
+  // CATALOG1: site_flow's finished-run receipts (none here) cross with the routines' ones.
+  const carry = { routines: { version: 1, entries: [] }, flows: { version: 1, entries: [] }, ledger: { tabs: [[10, { tabId: 10, state: 'user_viewing', url: 'https://a.test/', helped: { since: 1, until: 2 }, newsSeq: 3 }]], seq: 3, reportedSeq: 2 },
     warned: [11], noted: [12], taskCancelled: 'swap test', panelTask: { text: 'swap test', at: 123 },
     geometryUnverified: ['42:70:7:11'],
     shots: [[10, { rect: { x: 0, y: 0, w: 800, h: 600 }, width: 800, height: 600, at: Date.now(),

@@ -13,6 +13,11 @@
 //   cbmenu --snapshot <png> [--demo] [--dark] [--mode <key>] [--habits none|recording|recorded] [--legacy] [--restart]
 //                                draw the panel into a PNG (nothing on screen, no files, no power assertions);
 //                                without --habits the habits card shows the summary file as it is (read only)
+//   cbmenu --open-handoff <pid> <handoffId>
+//                                a hand-off waits for 「继续 / Continue」: the running panel shows that row's toast
+//                                (open-gui.json); with none running this starts the panel, which shows it (CONT7-PANEL)
+//   cbmenu --handoff-sim <scenario.json> | --snapshot-toast <png>
+//                                the hand-off rows against fake task-state files / the hand-off toast as a picture (tests)
 //
 // Files (next to the input lock, ~/Library/Caches/chrome-bridge-mcp/ by default):
 //   keepawake.json      {mode, until (epoch ms, timed modes), setAt}
@@ -20,6 +25,8 @@
 //   menubar.pid
 //   tasks/<pid>.json    one per MCP server with a task in progress (src/index.js writeTaskState)
 //   goto-<pid>.json     {tab, at}: 「带我去」 under an alert; that server shows the tab (src/index.js onGotoRequest)
+//   tasks/<pid>.json `handoff` and ~/Library/Application Support/chrome-bridge-mcp/continue-requests/<pid>-<id>.json:
+//                       a hand-off waiting for 「继续 / Continue」, and the click (see "hand-off Continue" below)
 // Pages 「状态 / 设置 / 记录」 (owner 2026-10-14: the panel showed and set too little for someone who does not code):
 //   settings.json   ~/Library/Application Support/chrome-bridge-mcp/ (CHROME_BRIDGE_SETTINGS); src/settings.js reads it
 //   activity.jsonl  same folder (CHROME_BRIDGE_ACTIVITY): one line per tool call, host names only
@@ -32,6 +39,7 @@
 import SwiftUI
 import AppKit
 import IOKit.pwr_mgt
+import IOKit.ps
 import Combine
 import CryptoKit
 
@@ -75,10 +83,10 @@ var DURATIONS: [Duration] { [
 ] }
 
 @discardableResult
-func setMode(_ key: String) -> Bool {
+func setMode(_ key: String, now: Double = nowMs()) -> Bool {
     guard key == "off" || DURATIONS.contains(where: { $0.key == key }) else { return false }
-    var o: [String: Any] = ["mode": key, "setAt": nowMs()]
-    if let min = DURATIONS.first(where: { $0.key == key })?.minutes { o["until"] = nowMs() + min * 60_000 }
+    var o: [String: Any] = ["mode": key, "setAt": now]
+    if let min = DURATIONS.first(where: { $0.key == key })?.minutes { o["until"] = now + min * 60_000 }
     writeJSON(MODE_FILE, o)
     return true
 }
@@ -525,6 +533,256 @@ func writePagePromptMutation(_ operation: [String: Any], file: String = SETTINGS
     })
 }
 
+// MARK: - site rules (ROUTE9): which tool for each site (src/settings.js siteRoutes; src/site-route.js answers site_route)
+
+/// One rule of the panel's 「网站用哪个工具」: a site's domain, the tool, and the Chrome profile to suggest (optional).
+struct SiteRoute: Equatable, Identifiable {
+    let domain: String, use: String, profile: String?
+    var id: String { domain }
+    var object: [String: Any] { profile.map { ["domain": domain, "use": use, "profile": $0] } ?? ["domain": domain, "use": use] }
+}
+
+/// The rules as src/settings.js reads them (siteRoutesValue): the same checks; an invalid list is invalid whole, and the
+/// panel then changes nothing (bad data is never replaced).
+struct SiteRoutesState: Equatable {
+    var rules: [SiteRoute] = [], valid = true
+    static let uses = ["mychrome", "headless", "fetch"]
+    static let maxRules = 200, profileMax = 64
+    static func validDomain(_ s: String) -> Bool {
+        s.range(of: #"\A(?:(?=[a-z0-9_.-]{1,253}\z)[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?)*|\[[0-9a-f:.]{2,45}\])\z"#,
+                options: .regularExpression) != nil
+    }
+    static func validProfile(_ s: String) -> Bool {
+        let scalars = s.unicodeScalars
+        return (1...profileMax).contains(scalars.count) && !scalars.contains { $0.value <= 0x1F || (0x7F...0x9F).contains($0.value) }
+    }
+    static func parse(_ raw: Any?) -> SiteRoute? {
+        guard let r = raw as? [String: Any], Set(r.keys).isSubset(of: ["domain", "use", "profile"]),
+              let domain = r["domain"] as? String, validDomain(domain), let use = r["use"] as? String, uses.contains(use) else { return nil }
+        if r.keys.contains("profile") {
+            guard let profile = r["profile"] as? String, validProfile(profile) else { return nil }
+            return SiteRoute(domain: domain, use: use, profile: profile)
+        }
+        return SiteRoute(domain: domain, use: use, profile: nil)
+    }
+    static func normalize(_ raw: Any?) -> SiteRoutesState {
+        guard let raw else { return SiteRoutesState() }
+        guard let rows = raw as? [Any], rows.count <= maxRules else { return SiteRoutesState(valid: false) }
+        var rules: [SiteRoute] = [], seen = Set<String>()
+        for row in rows {
+            guard let rule = parse(row), seen.insert(rule.domain).inserted else { return SiteRoutesState(valid: false) }
+            rules.append(rule)
+        }
+        return SiteRoutesState(rules: rules)
+    }
+    static func read(_ file: String = SETTINGS_FILE) -> SiteRoutesState { normalize(readSettingsObject(file)?["siteRoutes"]) }
+    var object: [String: Any] { ["valid": valid, "rules": rules.map { $0.object }] }
+}
+
+/// {op: "add", rule} (a domain that has a rule already is refused) or {op: "remove", domain}, under the settings lock
+/// (re-read and merged there, so a concurrent change of another setting is kept).
+func writeSiteRouteMutation(_ operation: [String: Any], file: String = SETTINGS_FILE) -> Bool {
+    writeSettingsObject(file, [:], mutate: { values in
+        let current = SiteRoutesState.normalize(values["siteRoutes"])
+        guard current.valid, let op = operation["op"] as? String else { return false }
+        var rules = current.rules
+        if op == "add", Set(operation.keys) == ["op", "rule"], let rule = SiteRoutesState.parse(operation["rule"]),
+           !rules.contains(where: { $0.domain == rule.domain }), rules.count < SiteRoutesState.maxRules {
+            rules.append(rule)
+        } else if op == "remove", Set(operation.keys) == ["op", "domain"], let domain = operation["domain"] as? String,
+                  let index = rules.firstIndex(where: { $0.domain == domain }) {
+            rules.remove(at: index)
+        } else { return false }
+        values["siteRoutes"] = rules.map { $0.object }
+        return true
+    })
+}
+
+/// The section's words (zh/en).
+enum SiteRouteText {
+    static var title: String { L("网站用哪个工具", "Which tool for each site") }
+    static var intro: String { L("AI 打开网站前会先问 MyChrome 该用哪个工具。这里的规则排在 AI 学到的经验之前；你让 AI 在你打开的页面上操作时，总是用你的 Chrome。没有规则时：LinkedIn、Facebook 等禁止机器人的网站用你的 Chrome，其他网站用无头浏览器。",
+                                 "Before opening a site, the AI asks MyChrome which tool to use. Rules here come before what the AI has learned; when you ask the AI to work on a page you have open, it always uses your Chrome. Without a rule: sites that block bots (LinkedIn, Facebook, …) use your Chrome; other sites use a headless browser.") }
+    static var empty: String { L("还没有规则。", "No rules yet.") }
+    static var invalid: String { L("设置文件里的网站规则无效，现在不生效，这里也不会改它。", "The site rules in the settings file are invalid: they are not used, and nothing is changed here.") }
+    static var domain: String { L("网站，例如 github.com", "Site, e.g. github.com") }
+    static var profile: String { L("Chrome 用户资料（可选）", "Chrome profile (optional)") }
+    static var add: String { L("添加", "Add") }
+    static var remove: String { L("删除", "Remove") }
+    static var badInput: String { L("网站要写成 example.com 这样的域名（也可以粘贴网址）；用户资料最多 64 个字。", "Write the site as a domain like example.com (or paste an address); a profile is at most 64 characters.") }
+    static var notSaved: String { L("没能保存：这个网站已经有规则，或设置文件正忙、无效。", "Not saved: this site has a rule already, or the settings file is busy or invalid.") }
+    static var short: String { L("AI 打开网站前先问 MyChrome 用哪个工具；这里的规则优先。", "Before opening a site, the AI asks MyChrome which tool to use; rules here come first.") }
+    static var manage: String { L("管理…", "Manage…") }
+    static var done: String { L("完成", "Done") }
+    static func summary(_ s: SiteRoutesState) -> String {
+        !s.valid ? L("规则无效", "Rules invalid") : s.rules.isEmpty ? L("还没有规则", "No rules yet") : L("\(s.rules.count) 条规则", "\(s.rules.count) rule(s)")
+    }
+    static func use(_ u: String) -> String {
+        switch u {
+        case "mychrome": return L("用你的 Chrome（MyChrome）", "Your Chrome (MyChrome)")
+        case "headless": return L("无头浏览器", "Headless browser")
+        default: return L("直接读取，不开浏览器", "Fetch, no browser")
+        }
+    }
+    static func profileLine(_ p: String) -> String { L("用户资料「\(p)」", "profile “\(p)”") }
+    static var all: [String: String] {
+        ["title": title, "intro": intro, "empty": empty, "invalid": invalid, "domain": domain, "profile": profile, "add": add,
+         "remove": remove, "badInput": badInput, "notSaved": notSaved, "mychrome": use("mychrome"), "headless": use("headless"), "fetch": use("fetch"),
+         "short": short, "manage": manage, "done": done, "summaryEmpty": summary(SiteRoutesState()), "summaryInvalid": summary(SiteRoutesState(valid: false))]
+    }
+}
+
+/// What the add form holds, and the two actions its buttons call.
+final class SiteRouteDraft: ObservableObject {
+    @Published var domain = ""
+    @Published var use = "mychrome"
+    @Published var profile = ""
+    @Published var error: String? = nil
+    let file: String
+    init(file: String = SETTINGS_FILE) { self.file = file }
+    /// The rule the form describes: the domain trimmed and lowercased (a pasted address: its host), the profile trimmed.
+    func candidate() -> [String: Any]? {
+        var d = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if d.contains("://"), let host = URL(string: d)?.host { d = host.lowercased() }
+        if d.hasSuffix(".") { d.removeLast() }
+        let p = profile.trimmingCharacters(in: .whitespacesAndNewlines)
+        var rule: [String: Any] = ["domain": d, "use": use]
+        if !p.isEmpty { rule["profile"] = p }
+        return SiteRoutesState.parse(rule) == nil ? nil : rule
+    }
+    func add() {
+        guard let rule = candidate() else { error = SiteRouteText.badInput; return }
+        if writeSiteRouteMutation(["op": "add", "rule": rule], file: file) { domain = ""; profile = ""; error = nil } else { error = SiteRouteText.notSaved }
+    }
+    func remove(_ rule: SiteRoute) {
+        error = writeSiteRouteMutation(["op": "remove", "domain": rule.domain], file: file) ? nil : SiteRouteText.notSaved
+    }
+}
+let SITE_ROUTE_DRAFT = SiteRouteDraft()
+
+struct SiteRouteRowView: View {
+    let rule: SiteRoute
+    @ObservedObject var draft: SiteRouteDraft
+    var body: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(rule.domain).font(.system(size: 13, weight: .semibold).monospaced()).lineLimit(1).textSelection(.enabled)
+                Text(([SiteRouteText.use(rule.use)] + (rule.profile.map { [SiteRouteText.profileLine($0)] } ?? [])).joined(separator: " · "))
+                    .font(.system(size: 11)).foregroundStyle(SUBTLE).lineLimit(1)
+            }
+            Spacer(minLength: 6)
+            Button { draft.remove(rule) } label: {
+                Text(SiteRouteText.remove).font(.system(size: 12, weight: .medium)).foregroundStyle(ALERT)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(ALERT.opacity(0.1)))
+            }.buttonStyle(.plain)
+        }
+    }
+}
+
+struct SiteRouteAddView: View {
+    @ObservedObject var draft: SiteRouteDraft
+    var disabled = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TextField(SiteRouteText.domain, text: $draft.domain).textFieldStyle(.roundedBorder).font(.system(size: 12))
+            Picker("", selection: $draft.use) {
+                ForEach(SiteRoutesState.uses, id: \.self) { Text(SiteRouteText.use($0)).tag($0) }
+            }.pickerStyle(.segmented).labelsHidden()
+            HStack(spacing: 6) {
+                TextField(SiteRouteText.profile, text: $draft.profile).textFieldStyle(.roundedBorder).font(.system(size: 12))
+                Button { draft.add() } label: {
+                    Text(SiteRouteText.add).font(.system(size: 12, weight: .semibold)).padding(.horizontal, 12).padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.07)))
+                }.buttonStyle(.plain).disabled(disabled)
+            }
+        }
+    }
+}
+
+/// The settings page's row: how many rules, and 「管理… / Manage…」, which opens the editor (a sheet, as the page-prompt rules).
+struct SiteRoutesSettingsView: View {
+    @ObservedObject var model: Model
+    @ObservedObject var draft: SiteRouteDraft = SITE_ROUTE_DRAFT
+    @State private var editing = false
+    var body: some View {
+        let state = SiteRoutesState.read(draft.file)
+        SettingRow(icon: "signpost.right", title: SiteRouteText.summary(state), sub: SiteRouteText.short, tint: state.valid ? SUBTLE : ALERT) {
+            Button { editing = true } label: {
+                Text(SiteRouteText.manage).font(.system(size: 12, weight: .medium)).padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.07)))
+            }.buttonStyle(.plain)
+        }
+        .sheet(isPresented: $editing) { SiteRoutesEditor(model: model, draft: draft) { editing = false } }
+    }
+}
+
+/// The editor: what the rules do, each rule with 「删除 / Remove」, and the add form.
+struct SiteRoutesEditor: View {
+    @ObservedObject var model: Model
+    @ObservedObject var draft: SiteRouteDraft
+    let done: () -> Void
+    var body: some View {
+        let state = SiteRoutesState.read(draft.file)
+        VStack(alignment: .leading, spacing: 10) {
+            Text(SiteRouteText.title).font(.system(size: 15, weight: .semibold))
+            Text(SiteRouteText.intro).font(.system(size: 11)).foregroundStyle(SUBTLE).fixedSize(horizontal: false, vertical: true)
+            if !state.valid {
+                Text(SiteRouteText.invalid).font(.system(size: 11)).foregroundStyle(ALERT).fixedSize(horizontal: false, vertical: true)
+            } else if state.rules.isEmpty {
+                Text(SiteRouteText.empty).font(.system(size: 11)).foregroundStyle(SUBTLE)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) { ForEach(state.rules) { SiteRouteRowView(rule: $0, draft: draft) } }
+            }.frame(maxHeight: 220)
+            SiteRouteAddView(draft: draft, disabled: !state.valid || state.rules.count >= SiteRoutesState.maxRules)
+            if let error = draft.error { Text(error).font(.system(size: 11)).foregroundStyle(ALERT).fixedSize(horizontal: false, vertical: true) }
+            HStack { Spacer(); Button(SiteRouteText.done) { done() }.keyboardShortcut(.defaultAction) }
+        }.padding(16).frame(width: 340)
+    }
+}
+
+/// `cbmenu --site-routes-sim <scenario.json>` (test/site-route.test.mjs): the section's production views and actions against
+/// a private settings file (CHROME_BRIDGE_SETTINGS is required, so a run never touches the real one). Steps: type {domain,
+/// use, profile}, pressAdd (SiteRouteAddView's own Button action, reached through its body), pressRemove {domain}
+/// (SiteRouteRowView's). Output: {"ok", "labels", "states": [after each step: rules, valid, error, buttons]}.
+enum SiteRoutesSim {
+    static let mark = "site-routes-sim needs CHROME_BRIDGE_SETTINGS"
+    static func out(_ o: [String: Any]) -> Never {
+        if let d = try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]) { print(String(decoding: d, as: UTF8.self)) }
+        exit(o["ok"] as? Bool == true ? 0 : 2)
+    }
+    static func run(_ path: String) -> Never {
+        guard let file = ProcessInfo.processInfo.environment["CHROME_BRIDGE_SETTINGS"], !file.isEmpty,
+              file == SETTINGS_FILE, file != SUPPORT_DIR + "/settings.json" else { out(["ok": false, "error": mark]) }
+        guard let d = FileManager.default.contents(atPath: path), let sc = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+              let steps = sc["steps"] as? [[String: Any]] else { out(["ok": false, "error": "usage: cbmenu --site-routes-sim <scenario.json>"]) }
+        let draft = SiteRouteDraft(file: file)
+        var states: [[String: Any]] = []
+        for s in steps {
+            var pressed = 0
+            switch s["op"] as? String ?? "" {
+            case "type":
+                draft.domain = s["domain"] as? String ?? ""; draft.use = s["use"] as? String ?? "mychrome"; draft.profile = s["profile"] as? String ?? ""
+            case "pressAdd":
+                let actions = MainActor.assumeIsolated { HandoffSim.buttonActions(SiteRouteAddView(draft: draft).body) }
+                pressed = actions.count
+                MainActor.assumeIsolated { actions.forEach { $0() } }
+            case "pressRemove":
+                guard let rule = SiteRoutesState.read(file).rules.first(where: { $0.domain == s["domain"] as? String }) else { out(["ok": false, "error": "no rule"]) }
+                let actions = MainActor.assumeIsolated { HandoffSim.buttonActions(SiteRouteRowView(rule: rule, draft: draft).body) }
+                pressed = actions.count
+                MainActor.assumeIsolated { actions.forEach { $0() } }
+            default: out(["ok": false, "error": "unknown step"])
+            }
+            var st = SiteRoutesState.read(file).object
+            st["error"] = draft.error ?? NSNull(); st["buttons"] = pressed; st["domainField"] = draft.domain
+            states.append(st)
+        }
+        out(["ok": true, "labels": SiteRouteText.all, "states": states])
+    }
+}
+
 /// Presence contains only bounded status, never observed prompt text or delivery/route tokens.
 struct PagePromptDeliveryStatus: Equatable {
     let observer: String, route: String?, transport: String, model: String, reason: String?
@@ -956,10 +1214,32 @@ func checksByApp(_ servers: [ServerInfo]) -> [SetupChecks] {
     return best.values.sorted { ($0.app ?? "") < ($1.app ?? "") }
 }
 
-/// One tool call from activity.jsonl: what, where (the host only), who, whether it worked.
+/// One tool call from activity.jsonl: what, where (the host only), who, whether it worked, how long it took, and the
+/// row's finite details (shown when the row is opened).
 struct ActivityItem: Identifiable {
     let id: Int
     let t: Double, who: String, color: Int, tool: String, host: String?, ok: Bool, code: String?
+    var ms: Double? = nil
+    var details: [(key: String, value: String)] = []
+}
+/// The fields every row shows in its own place; the rest are details.
+let ACTIVITY_SHOWN: Set<String> = ["t", "pid", "who", "color", "tool", "host", "ok", "ms"]
+/// PANEL1: a row's finite details (src/settings.js activityRecord writes finite words, bounded numbers and booleans only).
+/// Anything else — a longer or free-form string, an object, an odd key — is left out, so no text can show here.
+func activityDetails(_ j: [String: Any]) -> [(key: String, value: String)] {
+    j.keys.filter { !ACTIVITY_SHOWN.contains($0) }.sorted().compactMap { k -> (key: String, value: String)? in
+        guard k.range(of: "^[A-Za-z][A-Za-z0-9]{0,39}$", options: .regularExpression) != nil else { return nil }
+        if let b = jsonBool(j[k]) { return (k, b ? "true" : "false") }
+        if let n = jsonNum(j[k]), n.isFinite, abs(n) < 1e15 { return (k, n == n.rounded() ? String(Int64(n)) : oneDecimal(n)) }
+        if let v = j[k] as? String, v.range(of: "^[A-Za-z0-9_+]{1,64}$", options: .regularExpression) != nil { return (k, v) }
+        return nil
+    }
+}
+func durationText(_ ms: Double) -> String {
+    if ms < 1000 { return L("\(Int(ms.rounded())) 毫秒", "\(Int(ms.rounded())) ms") }
+    if ms < 60_000 { return L("\(oneDecimal(ms / 1000)) 秒", "\(oneDecimal(ms / 1000)) s") }
+    let sec = Int((ms / 1000).rounded())
+    return L("\(sec / 60) 分 \(sec % 60) 秒", "\(sec / 60) min \(sec % 60) s")
 }
 func readActivity(limit: Int = 300) -> [ActivityItem] {
     // The previous file first (src/settings.js renames the log past its size cap), then the current one.
@@ -970,13 +1250,24 @@ func readActivity(limit: Int = 300) -> [ActivityItem] {
     for (i, l) in lines.enumerated() {
         guard let j = (try? JSONSerialization.jsonObject(with: Data(l.utf8))) as? [String: Any], let t = jsonNum(j["t"]) else { continue }
         out.append(ActivityItem(id: i, t: t, who: uiWho(j["who"] as? String), color: Int(jsonNum(j["color"]) ?? 0),
-            tool: j["tool"] as? String ?? "", host: j["host"] as? String, ok: jsonBool(j["ok"]) ?? false, code: j["code"] as? String))
+            tool: j["tool"] as? String ?? "", host: j["host"] as? String, ok: jsonBool(j["ok"]) ?? false, code: j["code"] as? String,
+            ms: jsonNum(j["ms"]).flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }, details: activityDetails(j)))
     }
     return out.reversed()
 }
 var TOOL_LABEL: [String: String] { ["open_tab": L("打开网页", "Open page"), "close_tab": L("关闭标签", "Close tab"), "read_page": L("读取页面", "Read page"), "click": L("点击", "Click"), "type_text": L("输入文字", "Type text"),
                   "scroll": L("滚动页面", "Scroll page"), "select_option": L("选择选项", "Choose option"), "answer_dialog": L("回答网页弹窗", "Answer page dialog"), "wait_for_user": L("等你处理", "Wait for you"),
-                  "click_at": L("按位置点击", "Click at position"), "press_key": L("按键", "Press key"), "hover": L("鼠标悬停", "Hover"), "screenshot": L("截图", "Screenshot"), "auto_close": L("自动关闭标签", "Auto-close tab")] }
+                  "click_at": L("按位置点击", "Click at position"), "press_key": L("按键", "Press key"), "hover": L("鼠标悬停", "Hover"), "screenshot": L("截图", "Screenshot"), "auto_close": L("自动关闭标签", "Auto-close tab"),
+                  "auto_release": L("自动交还键鼠", "Input given back")] }
+/// HOLDGAP1: why MyChrome gave a task's keyboard and mouse back by itself (src/settings.js AUTO_RELEASE_CODES).
+func autoReleaseText(_ code: String?) -> String {
+    switch code ?? "" {
+    case "plan_idle": return L("AI 一段时间没有下一步", "No next step from the AI for a while")
+    case "plan_max": return L("连续接管已满 30 分钟", "Held for 30 minutes in a row")
+    case "outside_window": return L("挡路的是 Chrome 以外的窗口", "A window outside Chrome was in the way")   // BLOCKER1
+    default: return L("任务的接管", "Task takeover")
+    }
+}
 /// Why MyChrome closed an agent tab by itself (src/tabs.js decideSweep reasons).
 func autoCloseText(_ code: String?) -> String {
     switch code ?? "" {
@@ -1007,6 +1298,507 @@ func failureText(_ code: String?) -> String {
     case "unknown_tool": return L("AI 调了不存在的功能", "The AI called a function that does not exist")
     case "not_on_top", "activate_failed", "window_covered", "target_covered", "not_key_window": return L("没能把窗口切到前面", "Could not bring the window to the front")
     default: return L("没做成", "Did not succeed")
+    }
+}
+
+// MARK: - power (PANEL1): keep-awake assertions, the display-off mode (F1), the lid toggle (F2)
+//
+// Everything that touches power goes through a PowerSystem: RealPowerSystem in the live panel, a recorded fake in
+// `cbmenu --power-sim` (test/display-panel.test.mjs). Commands are fixed executables with fixed arguments, no shell; the one
+// privileged write is the lid toggle's administrator prompt, on the user's click only (no agent or MCP path reaches it).
+
+/// display-off.json {on, generation, setAt, by}: the display-off mode. src/power.js (SCREEN1) owns the schema; the panel
+/// reads it with the same rules (anything else reads as "off") and is the only writer of on:true.
+let DISPLAY_OFF_FILE = envPath("CHROME_BRIDGE_DISPLAY_OFF", SUPPORT_DIR + "/display-off.json")
+let POWER_DIR = (DISPLAY_OFF_FILE as NSString).deletingLastPathComponent
+/// <dir>/display-off-workers/<pid>.json {pid, at, ownInputEnd, sleptGeneration}: a live worker that performs the initial
+/// sleep under the shared input lease (SCREEN1).
+let DISPLAY_OFF_WORKERS = POWER_DIR + "/display-off-workers"
+/// lid-sleep.json {value: 1, setAt}: this toggle turned `disablesleep` on (absent: it did not).
+let LID_RECORD_FILE = POWER_DIR + "/lid-sleep.json"
+/// display-off-panel.json {doneGeneration, by, at} (panel-owned): the newest generation whose initial sleep is known to be
+/// done — a worker's stamp seen, or the panel's own command succeeded. It outlives a hand-over or a restart, so a new panel
+/// neither shows "off" without that evidence nor sleeps again after the worker that did it has left (Codex QA r1 A2).
+let DISPLAY_OFF_DONE_FILE = POWER_DIR + "/display-off-panel.json"
+func readDoneGeneration() -> Int {
+    guard let j = readJSON(DISPLAY_OFF_DONE_FILE), let g = jsonNum(j["doneGeneration"]), g >= 0, g <= 9_007_199_254_740_991,
+          g == g.rounded() else { return 0 }
+    return Int(g)
+}
+/// The shared input lock (src/lock.js LOCK_DIR): while it is held, input is the agent's, not the user's (Fable r2 #2).
+let INPUT_LOCK_DIR: String = {
+    if let lock = ProcessInfo.processInfo.environment["CHROME_BRIDGE_LOCK"], !lock.isEmpty { return lock }
+    return BASE + "/input.lock"
+}()
+let DISPLAY_OFF_BY = ["panel", "user_return", "user_takeover", "handoff"]
+
+/// The fixed commands (`pmset sleepnow` would sleep the whole Mac: it is not here).
+enum PowerCommand {
+    static let displaySleep = ["/usr/bin/pmset", "displaysleepnow"]
+    static let readPower = ["/usr/bin/pmset", "-g"]
+    static let readScreenLock = ["/usr/sbin/sysadminctl", "-screenLock", "status"]
+    static let lidOn = ["/usr/bin/osascript", "-e", "do shell script \"/usr/bin/pmset -a disablesleep 1\" with administrator privileges"]
+    static let lidOff = ["/usr/bin/osascript", "-e", "do shell script \"/usr/bin/pmset -a disablesleep 0\" with administrator privileges"]
+}
+
+/// What the panel does to power, through one seam.
+protocol PowerSystem: AnyObject {
+    func now() -> Double
+    /// IOPMAssertionCreateWithName; nil unless it returned kIOReturnSuccess.
+    func createAssertion(_ type: String, _ name: String) -> IOPMAssertionID?
+    func releaseAssertion(_ id: IOPMAssertionID)
+    /// IOPMAssertionDeclareUserActivity, passing the previous id back (continuous activity); the id now held, 0: none.
+    func declareUserActivity(_ previous: IOPMAssertionID) -> IOPMAssertionID
+    /// One fixed command (argv[0] is the executable), stdout and stderr together; nil: it did not start or ran past
+    /// `timeout`. `done` runs on the main queue.
+    func run(_ argv: [String], timeout: Double, done: @escaping ((code: Int32, out: String)?) -> Void)
+    /// Seconds since the last HID input (the event kinds of `cgevent idle`); nil: unknown.
+    func idleSeconds() -> Double?
+    /// The Mac runs on its battery now; nil: unknown.
+    func onBattery() -> Bool?
+    func alive(_ pid: Int32) -> Bool
+    func notify(_ text: String)
+}
+
+/// A fixed command without a shell, read as it comes; nil when it did not start or ran past the timeout.
+func runFixed(_ argv: [String], timeout: Double) -> (code: Int32, out: String)? {
+    guard let exe = argv.first else { return nil }
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: exe)
+    p.arguments = Array(argv.dropFirst())
+    p.standardInput = FileHandle.nullDevice
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = pipe
+    var data = Data()
+    let lock = NSLock()
+    pipe.fileHandleForReading.readabilityHandler = { h in let d = h.availableData; lock.lock(); data.append(d); lock.unlock() }
+    do { try p.run() } catch { pipe.fileHandleForReading.readabilityHandler = nil; return nil }
+    let deadline = Date().addingTimeInterval(timeout)
+    while p.isRunning && Date() < deadline { usleep(10_000) }
+    pipe.fileHandleForReading.readabilityHandler = nil
+    if p.isRunning { p.terminate(); return nil }
+    lock.lock(); data.append(pipe.fileHandleForReading.availableData); let all = data; lock.unlock()
+    return (p.terminationStatus, String(decoding: all, as: UTF8.self))
+}
+
+final class RealPowerSystem: PowerSystem {
+    typealias CreateFn = (CFString, IOPMAssertionLevel, CFString, UnsafeMutablePointer<IOPMAssertionID>) -> IOReturn
+    /// IOPMAssertionCreateWithName; `--power-sim`'s realCreate step passes a stub (the result check is what it tests).
+    private let create: CreateFn
+    init(create: @escaping CreateFn = { IOPMAssertionCreateWithName($0, $1, $2, $3) }) { self.create = create }
+    func now() -> Double { nowMs() }
+    func createAssertion(_ type: String, _ name: String) -> IOPMAssertionID? {
+        var id: IOPMAssertionID = 0
+        let r = create(type as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), name as CFString, &id)
+        return r == kIOReturnSuccess ? id : nil
+    }
+    func releaseAssertion(_ id: IOPMAssertionID) { IOPMAssertionRelease(id) }
+    func declareUserActivity(_ previous: IOPMAssertionID) -> IOPMAssertionID {
+        var id = previous
+        let r = IOPMAssertionDeclareUserActivity("MyChrome keep screen awake" as CFString, kIOPMUserActiveLocal, &id)
+        return r == kIOReturnSuccess ? id : 0
+    }
+    func run(_ argv: [String], timeout: Double, done: @escaping ((code: Int32, out: String)?) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = runFixed(argv, timeout: timeout)
+            DispatchQueue.main.async { done(r) }
+        }
+    }
+    func idleSeconds() -> Double? {
+        let kinds: [CGEventType] = [.mouseMoved, .leftMouseDown, .leftMouseUp, .rightMouseDown, .leftMouseDragged, .otherMouseDown,
+                                    .scrollWheel, .keyDown, .flagsChanged]
+        return kinds.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min()
+    }
+    func onBattery() -> Bool? {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let type = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() as String? else { return nil }
+        return type == kIOPMBatteryPowerKey ? true : type == kIOPMACPowerKey ? false : nil
+    }
+    func alive(_ pid: Int32) -> Bool { pid > 0 && (kill(pid, 0) == 0 || errno == EPERM) }
+    func notify(_ text: String) {
+        let quoted = "\"" + text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        run(["/usr/bin/osascript", "-e", "display notification \(quoted) with title \"MyChrome\""], timeout: 10) { _ in }
+    }
+}
+
+/// The display-off record, or nil (src/power.js validState: the same rules; on:true only by the panel).
+struct DisplayOffState: Equatable {
+    let on: Bool, generation: Int, setAt: Double, by: String
+    var object: [String: Any] { ["on": on, "generation": generation, "setAt": Int64(setAt.rounded()), "by": by] }
+}
+func validDisplayOff(_ v: Any?) -> DisplayOffState? {
+    guard let j = v as? [String: Any], let on = jsonBool(j["on"]), let g = jsonNum(j["generation"]), let setAt = jsonNum(j["setAt"]),
+          let by = j["by"] as? String, g >= 0, g <= 9_007_199_254_740_991, g == g.rounded(), setAt.isFinite, setAt > 0,
+          DISPLAY_OFF_BY.contains(by), !on || by == "panel" else { return nil }
+    return DisplayOffState(on: on, generation: Int(g), setAt: setAt, by: by)
+}
+func readDisplayOff(_ path: String = DISPLAY_OFF_FILE) -> DisplayOffState? {
+    guard let d = FileManager.default.contents(atPath: path) else { return nil }
+    return validDisplayOff(try? JSONSerialization.jsonObject(with: d))
+}
+/// A private file (0600 in a 0700 folder), replaced atomically: a reader never sees half of it.
+@discardableResult
+func writePrivateJSON(_ path: String, _ o: [String: Any]) -> Bool {
+    let dir = (path as NSString).deletingLastPathComponent
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    guard let d = try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]) else { return false }
+    let tmp = path + ".\(getpid()).tmp"
+    guard FileManager.default.createFile(atPath: tmp, contents: d, attributes: [.posixPermissions: 0o600]) else { return false }
+    guard rename(tmp, path) == 0 else { try? FileManager.default.removeItem(atPath: tmp); return false }
+    return true
+}
+
+/// A worker's stamp (src/power.js validWorker), alive only.
+struct DisplayOffWorker { let pid: Int32, ownInputEnd: Double, sleptGeneration: Int }
+func liveDisplayOffWorkers(_ dir: String = DISPLAY_OFF_WORKERS, alive: (Int32) -> Bool) -> [DisplayOffWorker] {
+    var out: [DisplayOffWorker] = []
+    for n in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] {
+        guard n.range(of: "^[0-9]{1,9}\\.json$", options: .regularExpression) != nil, let j = readJSON(dir + "/" + n),
+              let pid = jsonNum(j["pid"]), let at = jsonNum(j["at"]), let own = jsonNum(j["ownInputEnd"]), let slept = jsonNum(j["sleptGeneration"]),
+              pid > 0, pid < Double(Int32.max), pid == pid.rounded(), "\(Int(pid)).json" == n, at.isFinite, at > 0, own.isFinite, own >= 0,
+              slept >= 0, slept <= 9_007_199_254_740_991, slept == slept.rounded(), alive(Int32(pid)) else { continue }
+        out.append(DisplayOffWorker(pid: Int32(pid), ownInputEnd: own, sleptGeneration: Int(slept)))
+    }
+    return out
+}
+
+/// A MyChrome hold is active (src/tabs.js inputLockSnapshot, the same rule): the lock exists and its owner is alive and
+/// fresh; an unreadable lock is not proof that no agent holds the mouse.
+func inputLockHeld(_ dir: String = INPUT_LOCK_DIR, now: Double, alive: (Int32) -> Bool) -> Bool {
+    var st = stat()
+    if stat(dir, &st) != 0 { return errno != ENOENT }
+    if let o = readJSON(dir + "/owner.json") {
+        if let pid = jsonNum(o["pid"]), pid > 0, pid < Double(Int32.max), !alive(Int32(pid)) { return false }
+        if let since = jsonNum(o["since"]), now - since > 90_000 { return false }
+        return true
+    }
+    let mtime = Double(st.st_mtimespec.tv_sec) * 1000 + Double(st.st_mtimespec.tv_nsec) / 1_000_000
+    return now - mtime <= 90_000
+}
+
+/// `pmset -g` → SleepDisabled 1 or 0; nil (unknown: no such line, another value) is never "off".
+func parseSleepDisabled(_ out: String) -> Int? {
+    for line in out.split(separator: "\n") {
+        let w = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        if w.first == "SleepDisabled" { return w.count == 2 && w[1] == "1" ? 1 : w.count == 2 && w[1] == "0" ? 0 : nil }
+    }
+    return nil
+}
+/// `sysadminctl -screenLock status` (its words on stderr): "off", "on" (macOS locks after the display sleeps, at once or
+/// after a delay) or "unknown".
+func parseScreenLock(_ out: String) -> String {
+    if out.contains("screenLock is off") { return "off" }
+    if out.contains("screenLock delay is") || out.contains("screenLock is on") || out.contains("screenLock is immediate") { return "on" }
+    return "unknown"
+}
+
+/// keepawake.json → whether Keep screen awake holds now. An expired timer or a finished task writes the file "off" at once,
+/// whatever else goes on (the display-off mode included), so nothing brings it back later.
+final class KeepAwakeResolver {
+    private var sawTask = false, modeSetAt = 0.0
+    func resolve(now: Double, taskCount: Int) -> (want: Bool, file: [String: Any]) {
+        var m = readJSON(MODE_FILE) ?? ["mode": "off"]
+        let setAt = (m["setAt"] as? NSNumber)?.doubleValue ?? 0
+        if setAt != modeSetAt { modeSetAt = setAt; sawTask = false }
+        var want = false
+        switch m["mode"] as? String ?? "off" {
+        case "forever": want = true
+        case "task":
+            if taskCount > 0 { sawTask = true }
+            // Until the task running now (or the next one, if none is) is done.
+            want = taskCount > 0 || !sawTask
+            if sawTask && taskCount == 0 { setMode("off", now: now); m = readJSON(MODE_FILE) ?? m }
+        case "off": want = false
+        default:
+            want = now < ((m["until"] as? NSNumber)?.doubleValue ?? 0)
+            if !want { setMode("off", now: now); m = readJSON(MODE_FILE) ?? m }
+        }
+        return (want, m)
+    }
+}
+
+/// What the panel shows about power. Codes, not words (the panel words them in either language).
+struct PowerView: Equatable {
+    /// Keep screen awake holds both assertions (the sun icon; menubar-state.json `holding`).
+    var keepHeld = false
+    /// "refused": an assertion Keep screen awake needs was refused (it tries again in 30 s).
+    var holdError: String? = nil
+    /// The display-off mode: "off" | "waiting" (a worker turns the display off when the current action ends) | "on".
+    var displayOff = "off"
+    /// system_refused | not_saved | sleep_failed | system_lost
+    var displayOffError: String? = nil
+    /// sysadminctl -screenLock: "on" | "off" | "unknown".
+    var screenLock = "unknown"
+    /// pmset SleepDisabled: 1, 0, nil (unknown); lidRead: read at least once.
+    var lid: Int? = nil
+    var lidRead = false
+    var lidByPanel = false
+    var lidBusy = false
+    /// cancelled | denied | unchanged | unreadable | unconfirmed
+    var lidNote: String? = nil
+    var onBattery: Bool? = nil
+    var object: [String: Any] {
+        ["keepHeld": keepHeld, "holdError": holdError ?? NSNull(), "displayOff": displayOff, "displayOffError": displayOffError ?? NSNull(),
+         "screenLock": screenLock, "lid": lid ?? NSNull(), "lidRead": lidRead, "lidByPanel": lidByPanel, "lidBusy": lidBusy,
+         "lidNote": lidNote ?? NSNull(), "onBattery": onBattery ?? NSNull()]
+    }
+}
+
+let KEEP_AWAKE_WHY = "MyChrome keep screen awake"
+let DISPLAY_OFF_WHY = "MyChrome display off: background work continues"
+
+/// The panel's power state machine (main queue only).
+final class PowerControl {
+    static let displayType = kIOPMAssertionTypePreventUserIdleDisplaySleep as String
+    static let systemType = kIOPMAssertionTypePreventUserIdleSystemSleep as String
+    let sys: PowerSystem
+    private(set) var view = PowerView()
+    /// The view changed outside a tick (a command finished).
+    var changed: (() -> Void)?
+    private var display: IOPMAssertionID?, system: IOPMAssertionID?, activity: IOPMAssertionID = 0
+    private var lastActivity = -Double.infinity, retryAt = -Double.infinity
+    private var keepWant = false
+    private var mode: DisplayOffState?
+    /// The generation whose panel-run sleep command is in flight (-1: none); the newest done generation this process saw
+    /// (the record file is what a hand-over keeps; this covers a record that could not be written).
+    private var sleepingGeneration = -1, doneSeen = 0
+    private var lastLidRead = -Double.infinity, lidReadSeq = 0, lockReading = false
+    private var wasOnBattery = false, batteryEpisode = 0, notifiedEpisode = 0
+    var displayHeld: Bool { display != nil }
+    var systemHeld: Bool { system != nil }
+
+    init(_ sys: PowerSystem) { self.sys = sys }
+
+    /// Every tick: `keep` is what Keep screen awake wants (KeepAwakeResolver); `notify`: notifications are allowed.
+    func update(keep: Bool, notify allowed: Bool) {
+        keepWant = keep
+        let now = sys.now()
+        mode = readDisplayOff()
+        if let m = mode, m.on { checkUserReturn(m, now: now) }
+        apply(now: now)
+        progressInitialSleep(now: now)
+        if now - lastLidRead > 60_000 { readLid() }
+        battery(allowed: allowed)
+        changed?()
+    }
+
+    /// Fable r2 #2 (src/power.js userReturned, the same rule): input is the user's only while no MyChrome hold is active,
+    /// ≥ 1 s after the mode was set (the click itself) and ≥ 2 s after any worker's own last input or wake.
+    private func checkUserReturn(_ m: DisplayOffState, now: Double) {
+        guard !inputLockHeld(now: now, alive: sys.alive), let idle = sys.idleSeconds(), idle.isFinite, idle >= 0 else { return }
+        let last = now - idle * 1000
+        let own = liveDisplayOffWorkers(alive: sys.alive).map { $0.ownInputEnd }.max() ?? 0
+        if last >= m.setAt + 1000 && last >= own + 2000 { endMode(m, by: "user_return") }
+    }
+
+    /// Compare-and-set on the generation: a newer write (the panel again, a worker's end) wins.
+    @discardableResult
+    private func endMode(_ seen: DisplayOffState, by: String) -> Bool {
+        guard let cur = readDisplayOff(), cur.on, cur.generation == seen.generation else { mode = readDisplayOff(); return false }
+        let next = DisplayOffState(on: false, generation: cur.generation + 1, setAt: sys.now(), by: by)
+        guard writePrivateJSON(DISPLAY_OFF_FILE, next.object) else { return false }
+        mode = next
+        return true
+    }
+
+    /// Keep screen awake: both assertions or neither. Display-off mode: the system assertion only (no display assertion
+    /// and no activity declarations: they would wake the display). Never an "on" without what it needs (Codex r1).
+    private func apply(now: Double) {
+        let off = mode?.on == true
+        let wantSystem = keepWant || off, wantDisplay = keepWant && !off
+        if !wantDisplay { dropDisplay() }
+        if !wantSystem { dropSystem() }
+        var missing = (wantSystem && system == nil) || (wantDisplay && display == nil)
+        if missing && now >= retryAt {
+            if system == nil { system = sys.createAssertion(Self.systemType, off ? DISPLAY_OFF_WHY : KEEP_AWAKE_WHY) }
+            if wantDisplay && display == nil && system != nil { display = sys.createAssertion(Self.displayType, KEEP_AWAKE_WHY) }
+            // Partial acquisition rolls back: the system assertion alone is no "keep screen awake".
+            if wantDisplay && display == nil && !off { dropSystem() }
+            missing = (wantSystem && system == nil) || (wantDisplay && display == nil)
+            retryAt = missing ? now + 30_000 : -.infinity
+        }
+        view.holdError = missing && wantDisplay ? "refused" : nil
+        if off && system == nil, let m = mode, endMode(m, by: "panel") {
+            // Nothing keeps the Mac awake for background work: the mode is not left claiming it.
+            view.displayOffError = "system_lost"
+            return apply(now: now)
+        }
+        // The screen saver and the lock follow the idle timer, not display sleep: declare activity now and then
+        // (Keep screen awake only; never in the display-off mode).
+        if display != nil && system != nil && now - lastActivity > 50_000 {
+            activity = sys.declareUserActivity(activity)
+            lastActivity = now
+        }
+        view.keepHeld = display != nil && system != nil
+    }
+    private func dropDisplay() {
+        if let d = display { sys.releaseAssertion(d); display = nil }
+        if activity != 0 { sys.releaseAssertion(activity); activity = 0 }
+        lastActivity = -.infinity
+    }
+    private func dropSystem() { if let s = system { sys.releaseAssertion(s); system = nil } }
+
+    /// The button. On: end the mode. Off: hold and verify the system assertion, write the mode, stop the display's own
+    /// wake sources, then the initial sleep — a live worker does it under the shared input lease (SCREEN1); with none,
+    /// and the input lock free, the panel runs the fixed command itself.
+    func toggleDisplayOff() {
+        let now = sys.now()
+        view.displayOffError = nil
+        if let m = readDisplayOff(), m.on {
+            endMode(m, by: "panel")
+            apply(now: now)
+            progressInitialSleep(now: now)
+            changed?()
+            return
+        }
+        if system == nil { system = sys.createAssertion(Self.systemType, DISPLAY_OFF_WHY) }
+        guard system != nil else { view.displayOffError = "system_refused"; changed?(); return }
+        let workers = liveDisplayOffWorkers(alive: sys.alive)
+        // A generation nobody has seen: above the file's, every worker's last initial sleep and the panel's done record.
+        let previous = max(readDisplayOff()?.generation ?? 0, workers.map { $0.sleptGeneration }.max() ?? 0, readDoneGeneration())
+        let next = DisplayOffState(on: true, generation: previous + 1, setAt: now, by: "panel")
+        guard writePrivateJSON(DISPLAY_OFF_FILE, next.object) else {
+            if !keepWant { dropSystem() }
+            view.displayOffError = "not_saved"; changed?(); return
+        }
+        mode = next
+        apply(now: now)
+        progressInitialSleep(now: now)
+        changed?()
+    }
+
+    /// The mode's initial sleep. "on" only with completion evidence (a worker's sleptGeneration, or the panel's own
+    /// successful command), kept in DISPLAY_OFF_DONE_FILE; without it the mode is pending ("waiting"), also for a panel
+    /// that took over from another. When no worker is alive to do it and the input lock is free, the panel does it.
+    private func progressInitialSleep(now: Double) {
+        guard let m = mode, m.on else { view.displayOff = "off"; return }
+        if max(readDoneGeneration(), doneSeen) >= m.generation { view.displayOff = "on"; return }
+        let workers = liveDisplayOffWorkers(alive: sys.alive)
+        if workers.contains(where: { $0.sleptGeneration >= m.generation }) {
+            // Done by a worker: recorded, so its leaving later is no reason to sleep again.
+            markDone(m.generation, by: "worker")
+            view.displayOff = "on"
+            return
+        }
+        view.displayOff = "waiting"
+        if sleepingGeneration != m.generation && workers.isEmpty && !inputLockHeld(now: now, alive: sys.alive) { sleepDisplays(m.generation) }
+    }
+    private func markDone(_ generation: Int, by: String) {
+        doneSeen = max(doneSeen, generation)
+        writePrivateJSON(DISPLAY_OFF_DONE_FILE, ["doneGeneration": max(generation, readDoneGeneration()), "by": by, "at": Int64(sys.now().rounded())])
+    }
+
+    /// No worker: the panel turns the displays off itself (nothing holds input). Success is the completion evidence; a
+    /// failure cancels the mode.
+    private func sleepDisplays(_ generation: Int) {
+        sleepingGeneration = generation
+        sys.run(PowerCommand.displaySleep, timeout: 5) { [weak self] r in
+            guard let self else { return }
+            self.sleepingGeneration = -1
+            let m = readDisplayOff()
+            if r?.code == 0 {
+                self.markDone(generation, by: "panel")
+                if m?.on == true && m?.generation == generation { self.view.displayOff = "on" }
+            } else if let m, m.on, m.generation == generation, self.endMode(m, by: "panel") {
+                self.view.displayOffError = "sleep_failed"
+                self.apply(now: self.sys.now())
+                self.view.displayOff = "off"
+            }
+            self.changed?()
+        }
+    }
+
+    /// The panel is leaving. `endMode`: Quit or a signal — nothing keeps the Mac awake after it, so the display-off mode
+    /// ends too; false: a hand-over to a rebuilt panel, which holds the system assertion again within a second.
+    func leave(endMode endIt: Bool) {
+        if endIt, let m = readDisplayOff(), m.on { endMode(m, by: "panel") }
+        dropDisplay()
+        dropSystem()
+        view.keepHeld = false
+        changed?()
+    }
+
+    /// The panel opened: the lid state and the lock-after-sleep setting read now.
+    func refreshNow() { readLid(); readScreenLock() }
+
+    func readLid() {
+        lastLidRead = sys.now()
+        lidReadSeq += 1
+        let seq = lidReadSeq
+        sys.run(PowerCommand.readPower, timeout: 5) { [weak self] r in
+            guard let self, seq == self.lidReadSeq else { return }
+            self.setLid(r.flatMap { $0.code == 0 ? parseSleepDisabled($0.out) : nil })
+            self.changed?()
+        }
+    }
+    private func setLid(_ v: Int?) {
+        view.lid = v
+        view.lidRead = true
+        if v == 0 { try? FileManager.default.removeItem(atPath: LID_RECORD_FILE) }   // turned off since, here or elsewhere
+        view.lidByPanel = v == 1 && jsonNum(readJSON(LID_RECORD_FILE)?["value"]) == 1
+    }
+
+    /// The user's click only: one administrator prompt with a fixed command, then the value read back. A cancelled or
+    /// refused prompt changed nothing, whatever the readback shows. Success (and MyChrome's ownership of an "on") only on
+    /// a confirmed transition: the value before the click was known and the readback is the other one (Codex QA r1 A1).
+    func toggleLid() {
+        guard !view.lidBusy else { return }
+        let before = view.lid
+        let target = before == 1 ? 0 : 1
+        view.lidBusy = true
+        view.lidNote = nil
+        changed?()
+        sys.run(target == 1 ? PowerCommand.lidOn : PowerCommand.lidOff, timeout: 600) { [weak self] r in
+            guard let self else { return }
+            self.lidReadSeq += 1
+            let seq = self.lidReadSeq
+            self.lastLidRead = self.sys.now()
+            self.sys.run(PowerCommand.readPower, timeout: 5) { [weak self] back in
+                guard let self else { return }
+                let v = back.flatMap { $0.code == 0 ? parseSleepDisabled($0.out) : nil }
+                self.view.lidBusy = false
+                if r == nil || r?.code != 0 {
+                    self.view.lidNote = r?.out.contains("(-128)") == true ? "cancelled" : "denied"
+                } else if let b = before, let v, v == target, v != b {
+                    if target == 1 { writePrivateJSON(LID_RECORD_FILE, ["value": 1, "setAt": Int64(self.sys.now().rounded())]) }
+                    self.view.lidNote = nil
+                } else if v == nil {
+                    self.view.lidNote = "unreadable"
+                } else {
+                    // The value it should be, but not known before the click: not claimed as this click's doing.
+                    self.view.lidNote = v == target ? "unconfirmed" : "unchanged"
+                }
+                if seq == self.lidReadSeq { self.setLid(v) }
+                self.changed?()
+            }
+        }
+    }
+
+    func readScreenLock() {
+        guard !lockReading else { return }
+        lockReading = true
+        sys.run(PowerCommand.readScreenLock, timeout: 5) { [weak self] r in
+            guard let self else { return }
+            self.lockReading = false
+            self.view.screenLock = r.map { $0.code == 0 ? parseScreenLock($0.out) : "unknown" } ?? "unknown"
+            self.changed?()
+        }
+    }
+
+    /// Lid toggle on and the Mac on battery: the row warns (the view), and one notification per battery episode.
+    private func battery(allowed: Bool) {
+        let b = sys.onBattery()
+        if b == true && !wasOnBattery { batteryEpisode += 1; readLid() }   // a new episode: the lid state read fresh
+        wasOnBattery = b == true
+        view.onBattery = b
+        if b == true && view.lid == 1 && notifiedEpisode != batteryEpisode {
+            notifiedEpisode = batteryEpisode
+            if allowed {
+                sys.notify(L("「合盖不休眠」开着，Mac 正在用电池：合盖后会继续运行、耗电发热。可在菜单栏 MyChrome 里关闭。",
+                             "“Keep running with lid closed” is on and the Mac is on battery: with the lid closed it keeps running, draining the battery and heating up. Turn it off in the MyChrome menu."))
+            }
+        }
     }
 }
 
@@ -1045,6 +1837,17 @@ final class Model: ObservableObject {
     var conversationReading = false
     var gotoPending: [Int32: (id: String, generation: String, at: Double)] = [:]
     var guiRequestAt = 0.0
+    /// CONT7-PANEL: the hand-offs live workers publish (one row each), the Continue clicks not yet confirmed (row id →
+    /// click time), a note per worker, and the row a notification or an open request asked to show.
+    @Published var handoffs: [HandoffRow] = []
+    @Published var handoffSent: [String: Double] = [:]
+    @Published var handoffNotes: [Int32: String] = [:]
+    @Published var handoffFocus: String? = nil
+    /// `cbmenu --open-handoff`: the hand-off whose toast the controller shows next (looked for until HANDOFF_OPEN_MS).
+    @Published var handoffOpen: (pid: Int32, handoffId: String?, at: Double)? = nil
+    var handoffClock: () -> Double = { nowMs() }
+    /// Tests (--handoff-sim): called with the request's final and temporary paths just before it is published.
+    var handoffPublishProbe: ((String, String) -> Void)? = nil
     @Published var mode = "off"
     @Published var until: Double?
     @Published var holding = false
@@ -1086,14 +1889,26 @@ final class Model: ObservableObject {
     private var recorder: Process?
     private var cancelling = false
     let live: Bool
-    private var displayAssertion: IOPMAssertionID = 0, systemAssertion: IOPMAssertionID = 0
-    private var lastActivity = 0.0, sawTask = false, modeSetAt = 0.0
+    /// PANEL1: keep-awake assertions, the display-off mode and the lid toggle (nil when not live: a picture only).
+    private(set) var powerControl: PowerControl?
+    @Published var power = PowerView()
+    /// --snapshot --activity-open: the row shown opened.
+    var openActivity: Int? = nil
+    private let keepResolver = KeepAwakeResolver()
     private var timer: Timer?
 
     /// live: read and write the files, hold the assertions. Not live: a picture only (--snapshot).
     init(live: Bool) {
         self.live = live
         guard live else { return }
+        let pc = PowerControl(RealPowerSystem())
+        pc.changed = { [weak self, weak pc] in
+            guard let self, let pc else { return }
+            if self.power != pc.view { self.power = pc.view }
+            self.holding = pc.view.keepHeld
+        }
+        powerControl = pc
+        pc.readScreenLock()
         tick()
         // Common modes: an open panel must not stop expiry or the task check.
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
@@ -1108,24 +1923,9 @@ final class Model: ObservableObject {
     }
 
     func tick() {
-        var m = readJSON(MODE_FILE) ?? ["mode": "off"]
-        let setAt = (m["setAt"] as? NSNumber)?.doubleValue ?? 0
-        if setAt != modeSetAt { modeSetAt = setAt; sawTask = false }
         let t = liveTasks()
-        var want = false
-        switch m["mode"] as? String ?? "off" {
-        case "forever": want = true
-        case "task":
-            if !t.isEmpty { sawTask = true }
-            // Until the task running now (or the next one, if none is) is done.
-            want = !t.isEmpty || !sawTask
-            if sawTask && t.isEmpty { setMode("off"); m = readJSON(MODE_FILE) ?? m }
-        case "off": want = false
-        default:
-            want = nowMs() < ((m["until"] as? NSNumber)?.doubleValue ?? 0)
-            if !want { setMode("off"); m = readJSON(MODE_FILE) ?? m }
-        }
-        hold(want)
+        let (want, m) = keepResolver.resolve(now: nowMs(), taskCount: t.count)
+        powerControl?.update(keep: want, notify: lockedValue("notify").flatMap { jsonBool($0.value) } ?? settings.notify)
         mode = m["mode"] as? String ?? "off"
         until = (m["until"] as? NSNumber)?.doubleValue
         tasks = t
@@ -1135,33 +1935,29 @@ final class Model: ObservableObject {
         refreshPanelData()
         refreshConversation()
         refreshGotoResults()
+        refreshHandoffs()
         if let request = readJSON(BASE + "/open-gui.json"), let at = jsonNum(request["at"]),
            at > guiRequestAt, abs(now - at) < 10_000 {
             guiRequestAt = at
-            openConversations?(nil)
+            openRequested(request)
         }
         writeJSON(STATE_FILE, ["pid": Int(getpid()), "mode": mode, "holding": holding, "until": until ?? NSNull(),
-                               "tasks": t.count, "at": now, "handoffGUI": true])
+                               "tasks": t.count, "at": now, "handoffGUI": true, "displayOff": power.displayOff])
     }
 
+    /// prepareForExit's hold(false): the panel is leaving, so every power assertion goes and the display-off mode ends
+    /// with it (nothing keeps the Mac awake for background work once the panel is gone). Ticks decide through
+    /// powerControl.update; `true` changes nothing.
     func hold(_ on: Bool) {
-        if on && !holding {
-            let why = "MyChrome keep screen awake" as CFString
-            IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), why, &displayAssertion)
-            IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), why, &systemAssertion)
-            holding = true
-        } else if !on && holding {
-            IOPMAssertionRelease(displayAssertion)
-            IOPMAssertionRelease(systemAssertion)
-            holding = false
-        }
-        // The screen saver and the lock follow the idle timer, not display sleep: declare activity now and then.
-        if holding && nowMs() - lastActivity > 50_000 {
-            var id: IOPMAssertionID = 0
-            IOPMAssertionDeclareUserActivity("MyChrome keep screen awake" as CFString, kIOPMUserActiveLocal, &id)
-            lastActivity = nowMs()
-        }
+        guard !on else { return }
+        powerControl?.leave(endMode: true)
+        holding = false
     }
+
+    /// PANEL1 buttons (the live panel only).
+    func toggleDisplayOff() { guard live else { return }; powerControl?.toggleDisplayOff() }
+    func toggleLid() { guard live else { return }; powerControl?.toggleLid() }
+    func refreshPower() { powerControl?.refreshNow() }
 
     // MARK: habits
 
@@ -1482,7 +2278,8 @@ final class Model: ObservableObject {
         // Recording habits: hand over when it ends (Codex/Fable r13 r3 B4).
         if recorder != nil { pendingHandover = (exe, stamp); return }
         pendingHandover = nil
-        hold(false)
+        powerControl?.leave(endMode: false)   // the new panel holds the system assertion again and keeps the mode
+        holding = false
         try? FileManager.default.removeItem(atPath: PID_FILE)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: exe)
@@ -1528,10 +2325,11 @@ final class Model: ObservableObject {
         }
         return result
     }
-    var needsYou: Bool { attentionTasks.contains { $0.alert != nil } }
+    var needsYou: Bool { attentionTasks.contains { $0.alert != nil } || handoffs.contains { $0.state == "pending" } }
 
     /// The plain-language line under the switch.
     var keepLine: String {
+        if mode != "off" && power.displayOff != "off" { return L("显示器关闭期间暂停；结束后按这里的设置继续", "Paused while the display is off; then it continues as set here") }
         switch mode {
         case "off": return L("已关闭，按系统设置自动息屏", "Off: the display sleeps as set in macOS")
         case "forever": return L("一直保持，直到你在这里关闭", "Stays on until you turn it off here")
@@ -1785,7 +2583,6 @@ func uiLanguageLock(environment: [String: String] = ProcessInfo.processInfo.envi
 }
 /// I18N1: SETTINGS.uiLanguage. Each language is named in its own words.
 var UI_LANGUAGE_OPTIONS: [(key: String, label: String)] { [("auto", L("跟随系统", "Follow system")), ("en", "English"), ("zh", "中文")] }   // i18n-exempt: a language's own name
-var IDLE_OPTIONS: [(key: String, label: String)] { [("1.5", L("1.5 秒", "1.5 s")), ("3", L("3 秒", "3 s")), ("5", L("5 秒", "5 s"))] }
 var TAB_OPTIONS: [(key: String, label: String)] { [("10", L("10 分钟", "10 min")), ("30", L("30 分钟", "30 min")), ("60", L("1 小时", "1 hour")), ("0", L("不自动关", "Never"))] }
 func numKey(_ x: Double) -> String { x == x.rounded() ? String(Int(x)) : oneDecimal(x) }
 func lockedText(_ key: String, _ v: Any) -> String {
@@ -1934,10 +2731,11 @@ struct Panel: View {
                 }
             }
         }
+        if !model.handoffs.isEmpty { section(L("交给你的页面", "Handed to you")) { HandoffRows(model: model) } }
         if !model.tasks.isEmpty { section(L("AI 任务", "AI tasks")) { tasksBody } }
         section(L("AI 会话", "AI sessions")) { sessionsBody }
         section(L("准备情况", "Readiness")) { checksBody }
-        section(L("屏幕常亮", "Keep screen awake")) { keepBody }
+        section(L("屏幕与睡眠", "Display and sleep")) { keepBody }
     }
 
     @ViewBuilder var tasksBody: some View {
@@ -2112,6 +2910,10 @@ struct Panel: View {
             Spacer(minLength: 8)
             PillSwitch(isOn: model.on) { model.choose(model.on ? "off" : (model.tasks.isEmpty ? "60" : "task")) }
         }
+        if model.power.holdError != nil {
+            Label(L("没能保持屏幕常亮：系统拒绝了请求，30 秒后再试。", "Keep screen awake failed: macOS refused the request. It tries again in 30 seconds."), systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 11)).foregroundStyle(ALERT).fixedSize(horizontal: false, vertical: true)
+        }
         if model.on {
             VStack(alignment: .leading, spacing: 6) {
                 Text(L("保持多久", "For how long")).font(.system(size: 11, weight: .medium)).foregroundStyle(SUBTLE)
@@ -2132,7 +2934,107 @@ struct Panel: View {
                 }
             }
         }
+        Divider()
+        displayOffBody
+        Divider()
+        lidBody
     }
+
+    // PANEL1 power rows: begin (sub-texts ≤ 60 zh / 150 en: test/display-panel.test.mjs)
+    /// F1: the display goes dark now; background agents and programs keep running (an agent that needs the browser
+    /// lights it and turns it off again: SCREEN1).
+    @ViewBuilder var displayOffBody: some View {
+        let p = model.power
+        let active = p.displayOff != "off"
+        if active {
+            HStack(spacing: 12) {
+                Image(systemName: "moon.fill").font(.system(size: 18)).foregroundStyle(hex(0x6366F1)).frame(width: 30)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(p.displayOff == "waiting" ? L("即将关闭显示器", "Turning the display off") : L("显示器已关闭，后台继续运行", "Display off — background work continues"))
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(p.displayOff == "waiting" ? L("AI 当前的操作结束后关闭；在这之前动鼠标或键盘会取消。", "It turns off when the AI's current action ends; moving the mouse or typing before then cancels it.")
+                         : L("AI 要用浏览器时会自己点亮、做完再关；动鼠标或键盘即结束。", "An AI that needs the browser lights it and turns it off again. Moving the mouse or typing ends this."))
+                        .font(.system(size: 11)).foregroundStyle(SUBTLE).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        Button {
+            model.toggleDisplayOff()
+            if model.power.displayOff != "off" { close() }
+        } label: {
+            Label(active ? L("取消，让显示器亮着", "Cancel — keep the display on") : L("立即关闭显示器", "Turn display off now"), systemImage: active ? "sun.max" : "moon.fill")
+                .font(.system(size: 13, weight: .semibold)).frame(maxWidth: .infinity).padding(.vertical, 4)
+        }.buttonStyle(.bordered)
+        if !active {
+            Text(L("显示器马上熄灭，后台 agent 和程序继续运行；动鼠标或键盘即恢复。", "The display goes dark at once; background agents and programs keep running. Move the mouse or press a key to turn it back on."))
+                .font(.system(size: 11)).foregroundStyle(SUBTLE).fixedSize(horizontal: false, vertical: true)
+        }
+        if p.screenLock != "off" {
+            Label(p.screenLock == "on" ? L("这台 Mac 显示器睡眠后会锁屏：解锁前浏览器操作会被拒绝。", "This Mac locks when the display sleeps: browser actions are refused until you unlock it.")
+                  : L("显示器睡眠后 macOS 可能锁屏：解锁前浏览器操作会被拒绝。", "macOS may lock when the display sleeps: browser actions are refused until you unlock it."), systemImage: "lock.fill")
+                .font(.system(size: 11)).foregroundStyle(hex(0xEA6A0C)).fixedSize(horizontal: false, vertical: true)
+        }
+        if let e = p.displayOffError {
+            Label(displayOffErrorText(e), systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 11)).foregroundStyle(ALERT).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    func displayOffErrorText(_ code: String) -> String {
+        switch code {
+        case "system_refused": return L("没能让 Mac 保持运行（系统拒绝了请求），显示器没有关闭。", "The Mac could not be kept awake (macOS refused), so the display was not turned off.")
+        case "not_saved": return L("没能保存这个设置，显示器没有关闭。", "The setting could not be saved, so the display was not turned off.")
+        case "sleep_failed": return L("没能关闭显示器（pmset 出错），已取消。", "The display could not be turned off (pmset failed); cancelled.")
+        default: return L("没能让 Mac 保持运行，显示器关闭已结束。", "The Mac could not be kept awake, so display off has ended.")
+        }
+    }
+
+    /// F2: macOS `disablesleep` (system-wide), changed only by the user's click through one administrator prompt.
+    @ViewBuilder var lidBody: some View {
+        let p = model.power
+        let on = p.lid == 1
+        SettingRow(icon: "laptopcomputer", title: L("合盖不休眠", "Keep running with lid closed"), sub: lidStateLine, tint: on ? hex(0xEA6A0C) : SUBTLE) {
+            PillSwitch(isOn: on, label: (L("关闭合盖不休眠", "Turn off keep running with lid closed"), L("打开合盖不休眠", "Turn on keep running with lid closed"))) { model.toggleLid() }
+                .disabled(p.lidBusy || !p.lidRead).opacity(p.lidBusy || !p.lidRead ? 0.5 : 1)
+        }
+        Text(L("系统级设置，需要管理员密码；重启后、退出 MyChrome 后都保持不变。", "A system-wide setting (administrator password). It stays as set after a restart and after MyChrome quits."))
+            .font(.system(size: 11)).foregroundStyle(SUBTLE).fixedSize(horizontal: false, vertical: true)
+        Text(L("用电池时合盖也会继续运行，耗电发热；合盖时浏览器操作需要亮着的外接显示器。", "On battery with the lid closed the Mac keeps running, using battery and heating up. Lid closed, browser actions need an awake external display."))
+            .font(.system(size: 11)).foregroundStyle(SUBTLE).fixedSize(horizontal: false, vertical: true)
+        if on && p.onBattery == true {
+            HStack(alignment: .top, spacing: 8) {
+                Label(L("正在用电池：合盖后 Mac 不会睡眠，会耗电发热。", "On battery now: with the lid closed the Mac does not sleep and drains and heats up."), systemImage: "battery.25")
+                    .font(.system(size: 11, weight: .medium)).foregroundStyle(ALERT).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                PlainButton(text: L("关闭", "Turn off"), destructive: true) { model.toggleLid() }.disabled(p.lidBusy)
+            }
+        }
+        if let n = p.lidNote {
+            Text(lidNoteText(n)).font(.system(size: 11)).foregroundStyle(hex(0xEA6A0C)).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    var lidStateLine: String {
+        let p = model.power
+        if p.lidBusy { return L("等待管理员授权…", "Waiting for administrator approval…") }
+        if !p.lidRead { return L("正在读取当前状态…", "Reading the current state…") }
+        switch p.lid {
+        case 1: return p.lidByPanel ? L("已开启：合盖后 Mac 继续运行", "On: the Mac keeps running with the lid closed") : L("已开启（在 MyChrome 之外设置的）", "On — set outside MyChrome")
+        case 0: return L("已关闭：合盖后 Mac 会睡眠", "Off: the Mac sleeps when the lid closes")
+        default: return L("读不到当前状态", "The current state could not be read")
+        }
+    }
+
+    func lidNoteText(_ code: String) -> String {
+        switch code {
+        case "cancelled": return L("已取消，设置没有改变。", "Cancelled; nothing was changed.")
+        case "denied": return L("没有改成：管理员授权没有通过，设置没有改变。", "Not changed: administrator approval did not go through.")
+        case "unchanged": return L("命令已运行，但读回的设置没有变化。", "The command ran, but the setting reads back unchanged.")
+        case "unconfirmed": return L("现在读到的是开启，但点之前读不到状态，无法确认是这次改的。", "It reads On now, but the state before the click could not be read, so this change is not confirmed.")
+        default: return L("改完后读不到当前状态，请再打开面板看看。", "The state could not be read after the change; open the panel again to check.")
+        }
+    }
+    // PANEL1 power rows: end
 
     // MARK: 设置
 
@@ -2156,12 +3058,10 @@ struct Panel: View {
             Text(DISPLAY_SUB[cur] ?? "").font(.system(size: 11)).foregroundStyle(SUBTLE).fixedSize(horizontal: false, vertical: true)
             if let l = lock { LockedNote(env: SETTING_ENV["agentDisplay"]!, value: lockedText("agentDisplay", l.value), who: l.who) }
         }
-        section(L("接管键盘鼠标前，等你停手", "Wait for you to pause before taking over")) {
-            let lock = model.lockedValue("idleSeconds")
-            Choices(options: IDLE_OPTIONS, selected: numKey(lock.flatMap { jsonNum($0.value) } ?? s.idleSeconds), disabled: lock != nil) { model.set("idleSeconds", Double($0) ?? 1.5) }
-            Text(L("AI 要用键盘鼠标时，先等你停手这么久再接管；你在打字时它会等，不会抢着操作。只动鼠标不算在操作。", "Before using the keyboard and mouse, the AI waits until you have paused this long. While you type, it waits and never grabs control. Moving the mouse alone does not count."))
+        // TAKE8 (2026-11-08): no wait before a takeover any more; the old idleSeconds row is gone (the value is ignored).
+        section(L("接管键盘鼠标", "Taking over keyboard and mouse")) {
+            Text(L("agent 操作时直接接管键盘鼠标，连按两次 Esc 停止", "During an agent action MyChrome takes the keyboard and mouse at once; press Esc twice to stop"))
                 .font(.system(size: 11)).foregroundStyle(SUBTLE).fixedSize(horizontal: false, vertical: true)
-            if let l = lock { LockedNote(env: SETTING_ENV["idleSeconds"]!, value: lockedText("idleSeconds", l.value), who: l.who) }
         }
         section(L("AI 开的标签，多久没用就关掉", "Close AI tabs after they are unused for")) {
             let lock = model.lockedValue("tabIdleMinutes")
@@ -2201,10 +3101,11 @@ struct Panel: View {
                         "The MCP configuration of “\(l.who)” sets CHROME_BRIDGE_UI_LANG to \(v): that session's notifications and takeover card use it."), systemImage: "info.circle")
                     .font(.system(size: 11)).foregroundStyle(SUBTLE).fixedSize(horizontal: false, vertical: true)
             }
-            Text(L("菜单栏面板、会话中心、接管提示和系统通知使用的语言。跟随系统：Mac 的首选语言是中文时用中文，否则用英文。", "The language of this panel, the conversation center, the takeover card and system notifications. Follow system uses Chinese when your Mac's preferred language is Chinese, otherwise English."))
+            Text(L("菜单栏面板、会话中心、接管提示和系统通知使用的语言。跟随系统：Mac 的首选语言是中文时用中文，否则用英文。", "Used by this panel, the conversation center, the takeover card and notifications. Follow system: Chinese if the Mac prefers Chinese, else English."))
                 .font(.system(size: 11)).foregroundStyle(SUBTLE).fixedSize(horizontal: false, vertical: true)
         }
         section(L("网页弹窗", "Page pop-ups")) { PagePromptSettingsView(model: model) }
+        section(SiteRouteText.title) { SiteRoutesSettingsView(model: model) }   // ROUTE9
         section(L("我的操作习惯", "My operation habits")) { habitsBody }
         if !model.legacy.isEmpty {
             Text(L("这些设置改了马上生效，但只对新版本的 AI 会话有效；另有 \(model.legacy.count) 个旧会话要重启后才会用上。", "Changes apply at once, but only to AI sessions on the new version; \(model.legacy.count) older session(s) use them after a restart."))
@@ -2230,7 +3131,7 @@ struct Panel: View {
                                 Text(dayTitle(a.t, now: model.now)).font(.system(size: 11, weight: .semibold)).foregroundStyle(SUBTLE)
                                     .padding(.top, i == 0 ? 0 : 10).padding(.bottom, 4)
                             }
-                            ActivityRow(a: a)
+                            ActivityRow(a: a, open: model.openActivity == a.id)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -2327,8 +3228,10 @@ struct Panel: View {
     }
 }
 
+/// PANEL1: time · operation (and site) · outcome · duration; a click opens the session and the row's finite details.
 struct ActivityRow: View {
     let a: ActivityItem
+    @State var open = false
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
             Text(timeText(a.t)).font(.system(size: 11, design: .rounded)).monospacedDigit().foregroundStyle(SUBTLE).frame(width: 38, alignment: .leading)
@@ -2337,18 +3240,455 @@ struct ActivityRow: View {
                 HStack(spacing: 4) {
                     Text(TOOL_LABEL[a.tool] ?? a.tool).font(.system(size: 12, weight: .medium))
                     if let h = a.host { Text(h).font(.system(size: 12)).foregroundStyle(SUBTLE).lineLimit(1).truncationMode(.middle) }
+                    Spacer(minLength: 4)
+                    if let ms = a.ms { Text(durationText(ms)).font(.system(size: 10.5)).monospacedDigit().foregroundStyle(SUBTLE).lineLimit(1) }
                 }
-                Text(a.tool == "auto_close" ? autoCloseText(a.code) + " · " + a.who : a.who).font(.system(size: 10.5)).foregroundStyle(SUBTLE).lineLimit(1)
-                if !a.ok {
+                if a.tool == "auto_close" {
+                    Text(autoCloseText(a.code)).font(.system(size: 10.5)).foregroundStyle(SUBTLE).lineLimit(1)
+                } else if a.tool == "auto_release" {
+                    Text(autoReleaseText(a.code)).font(.system(size: 10.5)).foregroundStyle(SUBTLE).lineLimit(1)
+                } else if !a.ok {
                     Text(L("没做成：", "Did not succeed: ") + failureText(a.code)).font(.system(size: 10.5, weight: .medium)).foregroundStyle(ALERT)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                if open {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(a.who).font(.system(size: 10.5)).foregroundStyle(SUBTLE).lineLimit(1)
+                        ForEach(a.details, id: \.key) { d in
+                            Text(d.key + ": " + d.value).font(.system(size: 10, design: .monospaced)).foregroundStyle(SUBTLE).lineLimit(1).truncationMode(.middle)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
             }
-            Spacer(minLength: 4)
             Image(systemName: a.ok ? "checkmark" : "xmark").font(.system(size: 10, weight: .bold))
                 .foregroundStyle(a.ok ? hex(0x16A34A) : ALERT).padding(.top, 3)
         }
         .padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .onTapGesture { open.toggle() }
+        .help(L("点一下看详情", "Click for details"))
+    }
+}
+
+// MARK: - hand-off Continue (CONT7-PANEL, contracts-batch7.md Amendment r4)
+//
+// A worker publishes each hand-off that waits for the user in its task-state file (tasks/<pid>.json, src/index.js) as
+// `handoff: {id, generation, tabId, windowId, since, state: "pending"|"read_needed"}` (an array of such objects is read
+// the same way). The panel shows one row per hand-off — the agent's name, the tab id and its age, never a URL or a
+// title — with 「继续 / Continue」. A click writes <support>/continue-requests/<pid>-<id>.json = {handoffId, generation, at}
+// (0600 in a 0700 folder: written whole under a temporary name, then renamed into place), bound to the pid, id and
+// generation the worker publishes at that moment. The worker consumes it and changes `state`; 「已继续 / Continued」 shows
+// only once the published state is read_needed, and a click it has not confirmed within HANDOFF_ACK_MS may be repeated.
+// A row goes when its worker is gone, its generation changes or the hand-off ends. The toast (src/conversation-ui.swift)
+// and the MyChrome window show the same rows; a notification opens the window at its row (open-gui.json, --open-handoff).
+// Same-user trust, like every other MyChrome file: no socket, no peer check, no synthetic-click detection.
+
+let CONTINUE_DIR = SUPPORT_DIR + "/continue-requests"
+let HANDOFF_ACK_MS = 10_000.0
+let HANDOFF_OPEN_MS = 10_000.0
+let HANDOFF_STATES: Set<String> = ["pending", "read_needed"]
+
+struct HandoffRow: Identifiable, Equatable {
+    let pid: Int32, who: String, color: Int
+    let handoffId: String, generation: Int, tabId: Int, windowId: Int?, since: Double, state: String
+    /// One row per worker, hand-off and generation: a renewed generation is a new row (a click on the old one never counts).
+    var id: String { "\(pid):\(handoffId):\(generation)" }
+}
+
+/// The worker's hand-off id: 8–64 ASCII letters, digits or '-' (it becomes part of a file name).
+func validHandoffId(_ s: String) -> Bool {
+    (8...64).contains(s.utf8.count) && s.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122) || $0 == 45 }
+}
+/// A JSON integer from `lo` to 2^53 − 1 (not a boolean, not a fraction).
+func handoffInt(_ v: Any?, min lo: Double) -> Int? {
+    guard let n = jsonNum(v), n.isFinite, n >= lo, n <= 9_007_199_254_740_991, n == n.rounded() else { return nil }
+    return Int(n)
+}
+/// One published hand-off, every field checked; anything else in the record is ignored and never shown.
+func parseHandoff(_ v: Any?, pid: Int32, who: String, color: Int) -> HandoffRow? {
+    guard let j = v as? [String: Any], let id = j["id"] as? String, validHandoffId(id),
+          let generation = handoffInt(j["generation"], min: 1), let tab = handoffInt(j["tabId"], min: 0),
+          let since = jsonNum(j["since"]), since.isFinite, since > 0,
+          let state = j["state"] as? String, HANDOFF_STATES.contains(state) else { return nil }
+    var window: Int? = nil
+    if let w = j["windowId"], !(w is NSNull) {
+        guard let n = handoffInt(w, min: 0) else { return nil }
+        window = n
+    }
+    return HandoffRow(pid: pid, who: who, color: color, handoffId: id, generation: generation, tabId: tab, windowId: window, since: since, state: state)
+}
+/// The hand-offs live workers publish now, oldest first. Only tasks/<pid>.json of a live `pid` counts.
+func readHandoffs(_ dir: String = TASK_DIR, isAlive: (Int32) -> Bool = alive) -> [HandoffRow] {
+    var out: [HandoffRow] = [], seen = Set<String>()
+    for n in ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []).sorted() {
+        guard n.hasSuffix(".json"), let t = readJSON(dir + "/" + n), let p = handoffInt(t["pid"], min: 1), p < Int(Int32.max),
+              n == "\(p).json", isAlive(Int32(p)) else { continue }
+        let list: [Any] = t["handoff"] as? [Any] ?? (t["handoff"].map { [$0] } ?? [])
+        for h in list {
+            guard let row = parseHandoff(h, pid: Int32(p), who: uiWho(t["who"] as? String), color: handoffInt(t["color"], min: 0) ?? 0),
+                  seen.insert(row.id).inserted else { continue }
+            out.append(row)
+        }
+    }
+    return out.sorted { $0.since == $1.since ? $0.id < $1.id : $0.since < $1.since }
+}
+/// The request folder: created 0700 when missing; only a real directory of this user is used (never a link).
+func continueDir(_ dir: String = CONTINUE_DIR, create: Bool) -> Bool {
+    if create {
+        try? FileManager.default.createDirectory(atPath: (dir as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        if mkdir(dir, 0o700) != 0 && errno != EEXIST { return false }
+    }
+    var st = stat()
+    return lstat(dir, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR && st.st_uid == getuid()
+}
+/// The Continue request {handoffId, generation, at} for worker `pid`, nothing else in it: written whole to a 0600
+/// temporary file, then renamed onto <pid>-<id>.json (a reader never sees half of it; a link there is replaced, not
+/// followed). False when nothing was written.
+func writeContinueRequest(pid: Int32, handoffId: String, generation: Int, at: Double, dir: String = CONTINUE_DIR,
+                          beforePublish: ((String, String) -> Void)? = nil) -> Bool {
+    guard pid > 0, validHandoffId(handoffId), generation >= 1, at.isFinite, at > 0, continueDir(dir, create: true) else { return false }
+    let path = dir + "/\(pid)-\(handoffId).json"
+    let tmp = path + ".\(UUID().uuidString).tmp"
+    guard let data = try? JSONSerialization.data(withJSONObject: ["handoffId": handoffId, "generation": generation, "at": Int64(at.rounded())],
+                                                 options: [.sortedKeys]) else { return false }
+    let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+    guard fd >= 0 else { return false }
+    var ok = fchmod(fd, 0o600) == 0
+    if ok { ok = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, data.count) } == data.count }
+    if ok { ok = fsync(fd) == 0 }
+    close(fd)
+    if ok { beforePublish?(path, tmp) }
+    guard ok, rename(tmp, path) == 0 else { unlink(tmp); return false }
+    return true
+}
+/// Requests (and unfinished temporary files) left for a worker that is gone: nobody will read them.
+func sweepContinueRequests(_ dir: String = CONTINUE_DIR, isAlive: (Int32) -> Bool = alive) {
+    guard continueDir(dir, create: false) else { return }
+    for n in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] {
+        guard let dash = n.firstIndex(of: "-"), n[..<dash].allSatisfy({ $0.isASCII && $0.isNumber }),
+              let pid = Int32(n[..<dash]), pid > 0, !isAlive(pid) else { continue }
+        unlink(dir + "/" + n)
+    }
+}
+/// The panel that runs now (not this process), or nil.
+func runningPanelPid() -> Int32? {
+    guard let pid = (try? String(contentsOfFile: PID_FILE, encoding: .utf8)).flatMap({ Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }),
+          pid != getpid(), alive(pid) else { return nil }
+    return pid
+}
+
+/// What a row shows: waiting (the button), sending (clicked, the worker has not confirmed yet), retry (not confirmed
+/// within HANDOFF_ACK_MS: the button again), continued (the worker says read_needed).
+enum HandoffShown: String { case waiting, sending, retry, continued }
+func handoffAgeText(_ ms: Double) -> String {
+    let m = Int(max(0, ms) / 60_000)
+    if m < 1 { return L("刚刚", "just now") }
+    if m < 60 { return L("\(m) 分钟前", "\(m) min ago") }
+    return L("\(m / 60) 小时前", "\(m / 60) h ago")
+}
+func handoffLine(_ row: HandoffRow, now: Double) -> String {
+    L("标签 \(row.tabId) · \(handoffAgeText(now - row.since))", "Tab \(row.tabId) · \(handoffAgeText(now - row.since))")
+}
+func handoffStatusText(_ s: HandoffShown) -> String { s == .continued ? L("已继续", "Continued") : L("等待中", "Waiting") }
+func handoffNoteText(_ s: HandoffShown) -> String? {
+    switch s {
+    case .waiting: return nil
+    case .sending: return L("已发送，等 AI 确认", "Sent; waiting for the AI to confirm")
+    case .retry: return L("AI 还没确认，可以再点一次", "Not confirmed yet; you can click again")
+    case .continued: return L("AI 会先重新读一遍这个页面", "The AI reads the page again first")
+    }
+}
+
+extension Model {
+    /// Every tick: the published hand-offs; clicks, notes and the focus of rows that went away are forgotten.
+    func refreshHandoffs() {
+        let rows = readHandoffs()
+        if rows != handoffs { handoffs = rows }
+        let pending = Set(rows.filter { $0.state == "pending" }.map(\.id))
+        for k in handoffSent.keys where !pending.contains(k) { handoffSent.removeValue(forKey: k) }
+        let pids = Set(rows.map(\.pid))
+        for p in handoffNotes.keys where !pids.contains(p) { handoffNotes.removeValue(forKey: p) }
+        if let f = handoffFocus, !rows.contains(where: { $0.id == f }) { handoffFocus = nil }
+        sweepContinueRequests()
+    }
+    func handoffShown(_ row: HandoffRow) -> HandoffShown {
+        if row.state == "read_needed" { return .continued }
+        guard let sent = handoffSent[row.id] else { return .waiting }
+        return handoffClock() - sent < HANDOFF_ACK_MS ? .sending : .retry
+    }
+    /// 「继续」: the request for what the worker publishes now — the same live worker, hand-off id and generation, still
+    /// pending. A second click while the first is unconfirmed writes nothing.
+    func continueHandoff(_ row: HandoffRow) {
+        let now = handoffClock()
+        if let sent = handoffSent[row.id], now - sent < HANDOFF_ACK_MS { return }
+        guard let current = readHandoffs().first(where: { $0.pid == row.pid && $0.handoffId == row.handoffId }),
+              current.generation == row.generation, current.state == "pending" else {
+            handoffNotes[row.pid] = L("这个交接已经更新，请在当前这一行点「继续」。", "This hand-off has changed; click Continue on the current row.")
+            refreshHandoffs()
+            return
+        }
+        guard writeContinueRequest(pid: row.pid, handoffId: row.handoffId, generation: row.generation, at: now, beforePublish: handoffPublishProbe) else {
+            handoffNotes[row.pid] = L("「继续」没能交给 AI（请求没有保存），请再点一次。", "Continue did not reach the AI (the request was not saved); click again.")
+            return
+        }
+        handoffSent[row.id] = now
+        handoffNotes.removeValue(forKey: row.pid)
+    }
+    /// open-gui.json: {at} opens the MyChrome window; {at, pid, handoffId?} (`cbmenu --open-handoff`) asks for that
+    /// hand-off's toast and row (the controller shows them on the next model change: Controller.showNewAlert).
+    func openRequested(_ request: [String: Any]) {
+        guard let p = handoffInt(request["pid"], min: 1), p < Int(Int32.max) else { openConversations?(nil); return }
+        handoffOpen = (Int32(p), (request["handoffId"] as? String).flatMap { validHandoffId($0) ? $0 : nil }, handoffClock())
+    }
+    /// The toast's click: the window at that session, its hand-off row marked.
+    func openHandoff(pid: Int32, handoffId: String? = nil) {
+        handoffFocus = handoffs.first { $0.pid == pid && (handoffId == nil || $0.handoffId == handoffId) }?.id
+        openConversations?(pid)
+    }
+    /// The task a hand-off's toast belongs to (the worker's task card; its name alone when the file has none).
+    func toastTask(_ row: HandoffRow) -> AgentTask {
+        tasks.first { $0.id == row.pid } ?? AgentTask(id: row.pid, who: row.who, task: "", stepName: "", current: nil, total: nil,
+                                                       color: row.color, etaMs: nil, etaAt: nil)
+    }
+}
+
+struct HandoffRowView: View {
+    @ObservedObject var model: Model
+    let row: HandoffRow
+    /// The toast: its header already names the agent.
+    var compact = false
+    var body: some View {
+        let shown = model.handoffShown(row)
+        let done = shown == .continued
+        let tint = done ? hex(0x16A34A) : hex(0xEA6A0C)
+        let focused = model.handoffFocus == row.id
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: done ? "checkmark.circle.fill" : "hand.raised.fill").font(.system(size: 15)).foregroundStyle(tint).frame(width: 20)
+            let status = Text(handoffStatusText(shown)).font(.system(size: 11, weight: .semibold)).foregroundStyle(tint)
+                .padding(.horizontal, 6).padding(.vertical, 1.5).background(Capsule().fill(tint.opacity(0.12))).fixedSize()
+            VStack(alignment: .leading, spacing: 2) {
+                if !compact {
+                    HStack(spacing: 6) { Text(row.who).font(.system(size: 13, weight: .semibold)).lineLimit(1); status }
+                }
+                HStack(spacing: 6) {
+                    Text(handoffLine(row, now: model.now)).lineLimit(1)
+                    if compact { status }
+                }.font(.system(size: 11)).foregroundStyle(SUBTLE)
+                if let note = model.handoffNotes[row.pid] ?? handoffNoteText(shown) {
+                    Text(note).font(.system(size: 11)).foregroundStyle(model.handoffNotes[row.pid] != nil ? ALERT : SUBTLE)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 6)
+            if !done {
+                Button { model.continueHandoff(row) } label: {
+                    Text(L("继续", "Continue")).font(.system(size: 13, weight: .semibold)).padding(.horizontal, 4)
+                }.buttonStyle(.borderedProminent).disabled(shown == .sending)
+                    .help(L("页面处理完了：让 AI 接着在这个标签上操作", "Done on the page: let the AI go on with this tab"))
+            }
+        }
+        .padding(focused ? 6 : 0)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(focused ? Color.accentColor.opacity(0.12) : Color.clear))
+    }
+}
+
+/// The rows of one session (`pid`) or of all of them, as the panel, the toast and the MyChrome window show them.
+struct HandoffRows: View {
+    @ObservedObject var model: Model
+    var pid: Int32? = nil
+    var compact = false
+    var limit = Int.max
+    var body: some View {
+        let rows = Array(model.handoffs.filter { pid == nil || $0.pid == pid }.prefix(limit))
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(Array(rows.enumerated()), id: \.element.id) { i, row in
+                if i > 0 { Divider() }
+                HandoffRowView(model: model, row: row, compact: compact)
+            }
+            if !compact {
+                Text(L("处理完页面后点「继续」，AI 才会接着操作。", "When you are done on the page, click Continue; the AI waits until then."))
+                    .font(.system(size: 11)).foregroundStyle(SUBTLE).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+/// Sample rows for the pictures (--snapshot … --handoffs demo, --snapshot-gui --handoff; not anyone's data), or the rows
+/// the task-state folder holds now (--handoffs files: a test's fake workers).
+enum HandoffDemo {
+    static func row(_ pid: Int32, _ who: String, _ color: Int, _ id: String, _ tab: Int, _ since: Double, _ state: String) -> HandoffRow {
+        HandoffRow(pid: pid, who: who, color: color, handoffId: id, generation: 1, tabId: tab, windowId: 1, since: since, state: state)
+    }
+    static func apply(_ m: Model, _ argv: [String]) {
+        guard let i = argv.firstIndex(of: "--handoffs"), i + 1 < argv.count else { return }
+        let now = nowMs()
+        switch argv[i + 1] {
+        case "files": m.handoffs = readHandoffs()
+        case "demo":
+            m.handoffs = [row(1, "Claude Code · demo", 0, "demo-handoff-0001", 12, now - 3 * 60_000, "pending"),
+                          row(2, "Codex · demo", 1, "demo-handoff-0002", 27, now - 40_000, "pending"),
+                          row(5, L("Claude · 主目录", "Claude · home folder"), 2, "demo-handoff-0005", 31, now - 9 * 60_000, "read_needed")]
+            m.handoffSent[m.handoffs[1].id] = now - 2000
+        default: break
+        }
+    }
+    static func gui(_ m: Model) {
+        m.handoffs = [row(101, L("Codex · 模考体验", "Codex · mock test"), 0, "demo-handoff-0101", 10, nowMs() - 2 * 60_000, "pending")]
+        m.handoffFocus = m.handoffs[0].id
+    }
+}
+
+/// --snapshot-toast <png> [--dark] [--state pending|sending|continued] [--no-alert]: the hand-off toast as a picture.
+enum ToastSnapshot {
+    static func write(_ path: String, argv: [String]) {
+        let m = Model(live: false)
+        let now = nowMs()
+        m.now = now
+        let state = argv.firstIndex(of: "--state").flatMap { $0 + 1 < argv.count ? argv[$0 + 1] : nil } ?? "pending"
+        let task = AgentTask(id: 101, who: L("Codex · 模考体验", "Codex · mock test"), task: L("完成一套阅读试卷", "Complete a reading test"), stepName: "",
+                             current: nil, total: nil, color: 0, etaMs: nil, etaAt: nil,
+                             alert: argv.contains("--no-alert") ? nil : L("需要你登录练习网站。", "Please sign in to the practice site."), alertTab: 10)
+        m.tasks = [task]
+        m.handoffs = [HandoffDemo.row(101, task.who, 0, "demo-handoff-0101", 10, now - 2 * 60_000, state == "continued" ? "read_needed" : "pending")]
+        if state == "sending" { m.handoffSent[m.handoffs[0].id] = now - 1000 }
+        let dark = argv.contains("--dark")
+        let height = HandoffToastView.height(rows: m.handoffs.count)
+        let view = HandoffToastView(model: m, task: task, height: height, open: {}, dismiss: {})
+            .background(dark ? hex(0x2A2A2D) : hex(0xEFEFF2))
+            .environment(\.colorScheme, dark ? .dark : .light)
+        let host = NSHostingView(rootView: view)
+        host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        host.frame = NSRect(origin: .zero, size: host.fittingSize)
+        host.layoutSubtreeIfNeeded()
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { exit(1) }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        guard let png = rep.representation(using: .png, properties: [:]) else { exit(1) }
+        try? png.write(to: URL(fileURLWithPath: path))
+        print("{\"ok\":true,\"w\":\(Int(host.bounds.width)),\"h\":\(Int(host.bounds.height))}")
+    }
+}
+
+/// `cbmenu --handoff-sim <scenario.json>` (test/cont7-panel.test.mjs): the production Model — picture-only (live: false:
+/// no power assertion, window, status item or notification) — runs its real tick() over fake task-state files in the
+/// folders CHROME_BRIDGE_LOCK and CFFIXED_USER_HOME name (both required, so a run never touches the real ones). Rows,
+/// clicks, request files and open requests go through the production code; the clock of the click window is fake.
+/// Steps: task {pid, json | text, name?}, rmTask {pid}, tick {advance}, advance {ms}, click {pid, id} | {row} (the model's
+/// action), press {pid, id} (the production row view's own Button action, reached through its body), toastClick {pid, id},
+/// consumeOpen, consume {pid, id}, waitDead {pid, ms}, open {pid?, handoffId?, ago?}. Every request is also recorded at its publication
+/// boundary (just before the rename); `watch: [pid]` records whether each such pid is alive after every step (a test's own
+/// stand-in workers, so their premature or missing end is told apart from a result). Output: {"ok", "states": [after each step]}.
+enum HandoffSim {
+    static let mark = "handoff-sim needs CHROME_BRIDGE_LOCK and CFFIXED_USER_HOME"
+    static func fail(_ why: String) -> Never {
+        if let d = try? JSONSerialization.data(withJSONObject: ["ok": false, "error": why]) { print(String(decoding: d, as: UTF8.self)) }
+        exit(2)
+    }
+    /// The stored action of every SwiftUI Button reachable in a view's body (no window, no event: the closure itself).
+    @MainActor static func buttonActions(_ value: Any, depth: Int = 0) -> [@MainActor () -> Void] {
+        guard depth < 80 else { return [] }
+        let m = Mirror(reflecting: value)
+        if String(describing: type(of: value)).hasPrefix("Button<"), let a = m.children.first(where: { $0.label == "action" })?.value {
+            if let f = (Mirror(reflecting: a).children.first?.value ?? a) as? @MainActor () -> Void { return [f] }
+        }
+        return m.children.flatMap { buttonActions($0.value, depth: depth + 1) }
+    }
+    static func text(_ p: String) -> Any {
+        var st = stat()
+        guard lstat(p, &st) == 0 else { return NSNull() }
+        return FileManager.default.contents(atPath: p).map { String(decoding: $0, as: UTF8.self) } ?? "<unreadable>"
+    }
+    static func requests() -> [[String: Any]] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: CONTINUE_DIR)) ?? []).sorted().map { n in
+            let p = CONTINUE_DIR + "/" + n
+            var st = stat()
+            let ok = lstat(p, &st) == 0
+            let kind = !ok ? "?" : (st.st_mode & S_IFMT) == S_IFLNK ? "link" : (st.st_mode & S_IFMT) == S_IFDIR ? "dir" : "file"
+            let text = kind == "file" ? FileManager.default.contents(atPath: p).map { String(decoding: $0, as: UTF8.self) } : nil
+            return ["name": n, "kind": kind, "mode": ok ? Int(st.st_mode & 0o777) : -1, "text": text ?? NSNull()]
+        }
+    }
+    static func run(_ path: String) -> Never {
+        let env = ProcessInfo.processInfo.environment
+        let home = env["CFFIXED_USER_HOME"] ?? ""
+        guard !home.isEmpty, !(env["CHROME_BRIDGE_LOCK"] ?? "").isEmpty, realPath(NSHomeDirectory()) == realPath(home),
+              SUPPORT_DIR == NSHomeDirectory() + "/Library/Application Support/chrome-bridge-mcp" else { fail(mark) }
+        guard let d = FileManager.default.contents(atPath: path), let sc = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+              let steps = sc["steps"] as? [[String: Any]] else { fail("usage: cbmenu --handoff-sim <scenario.json>") }
+        let m = Model(live: false)
+        var clock = nowMs()
+        m.handoffClock = { clock }
+        var opened: [Any] = []
+        m.openConversations = { pid in opened.append(pid.map { Int($0) } ?? NSNull()) }
+        var boundary: [[String: Any]] = []
+        m.handoffPublishProbe = { path, tmp in
+            boundary.append(["final": text(path), "tmp": text(tmp), "tmpName": (tmp as NSString).lastPathComponent])
+        }
+        var pressed: Any = NSNull()
+        let watch = (sc["watch"] as? [NSNumber] ?? []).map { $0.int32Value }
+        var states: [[String: Any]] = []
+        let num = { (s: [String: Any], k: String, d: Double) in jsonNum(s[k]) ?? d }
+        for s in steps {
+            let op = s["op"] as? String ?? ""
+            let pid = Int(num(s, "pid", 0)), id = s["id"] as? String ?? ""
+            pressed = NSNull()
+            switch op {
+            case "task":
+                let file = TASK_DIR + "/\(s["name"] as? String ?? String(pid)).json"
+                if let j = s["json"] as? [String: Any] { writeJSON(file, j) }
+                else if let t = s["text"] as? String {
+                    try? FileManager.default.createDirectory(atPath: TASK_DIR, withIntermediateDirectories: true)
+                    try? t.write(toFile: file, atomically: true, encoding: .utf8)
+                }
+            case "rmTask": unlink(TASK_DIR + "/\(pid).json")
+            case "tick": clock += num(s, "advance", 1000); m.tick()
+            case "advance": clock += num(s, "ms", 1000)
+            case "click":
+                if let r = s["row"] as? [String: Any] {
+                    // a row as an older picture of the panel showed it
+                    m.continueHandoff(HandoffRow(pid: Int32(num(r, "pid", 0)), who: "", color: 0, handoffId: r["id"] as? String ?? "",
+                                                 generation: Int(num(r, "generation", 1)), tabId: Int(num(r, "tabId", 0)), windowId: nil,
+                                                 since: num(r, "since", 1), state: r["state"] as? String ?? "pending"))
+                } else if let row = m.handoffs.first(where: { Int($0.pid) == pid && $0.handoffId == id }) {
+                    m.continueHandoff(row)
+                } else { fail("click: no row \(pid) \(id)") }
+            case "press":
+                guard let row = m.handoffs.first(where: { Int($0.pid) == pid && $0.handoffId == id }) else { fail("press: no row \(pid) \(id)") }
+                let actions = MainActor.assumeIsolated { buttonActions(HandoffRowView(model: m, row: row).body) }
+                pressed = actions.count
+                MainActor.assumeIsolated { actions.forEach { $0() } }
+            case "toastClick": m.openHandoff(pid: Int32(pid), handoffId: id.isEmpty ? nil : id)
+            case "consumeOpen": m.handoffOpen = nil   // what the controller does once it has shown the requested row
+            case "consume": unlink(CONTINUE_DIR + "/\(pid)-\(id).json")
+            case "waitDead":
+                // a worker the test stops meanwhile (the sim itself stops nothing): wait until its pid is gone
+                let until = Date().addingTimeInterval(num(s, "ms", 5000) / 1000)
+                while alive(Int32(pid)) && Date() < until { usleep(20_000) }
+            case "open":
+                var o: [String: Any] = ["at": Int64(nowMs() - num(s, "ago", 0))]
+                if let p = s["pid"] { o["pid"] = p }
+                if let h = s["handoffId"] { o["handoffId"] = h }
+                writeJSON(BASE + "/open-gui.json", o)
+            default: fail("unknown step: \(op)")
+            }
+            states.append(["op": op, "label": s["label"] ?? NSNull(), "clock": Int64(clock), "needsYou": m.needsYou,
+                           "buttons": pressed, "boundary": boundary,
+                           "alive": Dictionary(uniqueKeysWithValues: watch.map { (String($0), alive($0)) }),
+                           "handoffOpen": m.handoffOpen.map { ["pid": Int($0.pid), "handoffId": $0.handoffId ?? NSNull()] as [String: Any] } ?? NSNull(),
+                           "focus": m.handoffFocus ?? NSNull(), "opened": opened, "tasks": m.tasks.map { Int($0.id) },
+                           "notes": Dictionary(uniqueKeysWithValues: m.handoffNotes.map { (String($0.key), $0.value) }),
+                           "requests": requests(), "dirOK": continueDir(create: false),
+                           "rows": m.handoffs.map { r -> [String: Any] in
+                               let shown = m.handoffShown(r)
+                               return ["id": r.id, "pid": Int(r.pid), "who": r.who, "handoffId": r.handoffId, "generation": r.generation,
+                                       "tabId": r.tabId, "windowId": r.windowId ?? NSNull(), "since": Int64(r.since), "state": r.state,
+                                       "shown": shown.rawValue, "status": handoffStatusText(shown), "note": (m.handoffNotes[r.pid] ?? handoffNoteText(shown)).map { $0 as Any } ?? NSNull(),
+                                       "line": handoffLine(r, now: m.now), "focused": m.handoffFocus == r.id]
+                           }])
+        }
+        guard let out = try? JSONSerialization.data(withJSONObject: ["ok": true, "states": states], options: [.sortedKeys]) else { fail("output") }
+        print(String(decoding: out, as: UTF8.self))
+        exit(0)
     }
 }
 
@@ -2454,21 +3794,48 @@ final class Controller: NSObject, NSWindowDelegate, NSApplicationDelegate {
     }
     func applicationWillTerminate(_ notification: Notification) { model.onboarding.stop(); model.newSession.stop() }
     func showNewAlert() {
+        // CONT7-PANEL: a hand-off keeps its toast (with Continue) until it ends, also after the page's alert has gone.
         let current = Set(model.attentionTasks.compactMap { task in task.alert.map { _ in "\(task.id):\(task.alertToken ?? task.alert ?? "")" } })
+            .union(model.handoffs.map { "handoff:" + $0.id })
         seenAlerts.formIntersection(current)
         if toastKey.map({ !current.contains($0) }) ?? false {
             toast?.orderOut(nil); toast = nil; toastKey = nil
         }
-        guard model.settings.notify else { seenAlerts.formUnion(current); return }
-        for task in model.attentionTasks where task.alert != nil {
-            let key = "\(task.id):\(task.alertToken ?? task.alert ?? "")"
-            guard !seenAlerts.contains(key) else { continue }
-            seenAlerts.insert(key)
-            toast?.orderOut(nil)
-            toastKey = key
-            toast = HandoffToast(model: model, task: task) { [weak self] in self?.showConversations(task.id) }
-            toast?.orderFrontRegardless()
+        if model.settings.notify {
+            for task in model.attentionTasks where task.alert != nil {
+                let key = "\(task.id):\(task.alertToken ?? task.alert ?? "")"
+                guard !seenAlerts.contains(key) else { continue }
+                seenAlerts.insert(key)
+                presentToast(task, key: key)
+            }
+            // A new pending hand-off pops the toast; one the client's dialog continued before it was seen pops nothing.
+            for row in model.handoffs {
+                let key = "handoff:" + row.id
+                guard !seenAlerts.contains(key) else { continue }
+                seenAlerts.insert(key)
+                if row.state == "pending" { presentToast(model.toastTask(row), key: key, handoffId: row.handoffId) }
+            }
+        } else { seenAlerts.formUnion(current) }
+        // `cbmenu --open-handoff` (a running panel's open-gui.json, or this panel's own start): that row marked and its toast
+        // shown, whatever the notification setting (a deliberate request); a row not published yet is looked for again on
+        // each model change until HANDOFF_OPEN_MS has passed.
+        if let r = model.handoffOpen {
+            if let row = model.handoffs.first(where: { $0.pid == r.pid && (r.handoffId == nil || $0.handoffId == r.handoffId) }) {
+                model.handoffOpen = nil
+                model.handoffFocus = row.id
+                let key = "handoff:" + row.id
+                seenAlerts.insert(key)
+                // shown again when it is not on screen: another hand-off's toast, none, or this one hidden with 「稍后 / Later」
+                if toastKey != key || toast?.isVisible != true { presentToast(model.toastTask(row), key: key, handoffId: row.handoffId) }
+            } else if model.handoffClock() - r.at > HANDOFF_OPEN_MS { model.handoffOpen = nil }
         }
+    }
+    /// The toast's click opens the MyChrome window at that session (its hand-off row marked, when it has one).
+    private func presentToast(_ task: AgentTask, key: String, handoffId: String? = nil) {
+        toast?.orderOut(nil)
+        toastKey = key
+        toast = HandoffToast(model: model, task: task) { [weak self] in self?.model.openHandoff(pid: task.id, handoffId: handoffId) }
+        toast?.orderFrontRegardless()
     }
     func icon() {
         let busy = !model.tasks.isEmpty || model.servers.contains { $0.busy != nil }
@@ -2484,6 +3851,7 @@ final class Controller: NSObject, NSWindowDelegate, NSApplicationDelegate {
         if popover.isShown { popover.performClose(nil); return }
         guard let b = item.button else { return }
         model.tick()
+        model.refreshPower()    // PANEL1: the lid state and the lock-after-sleep setting, read when the panel opens
         model.requestChecks()   // the header shows what is wrong on every page (Fable r13 r2 B2)
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
@@ -2498,6 +3866,21 @@ enum CBMenu {
 
     static func main() {
         let argv = Array(CommandLine.arguments.dropFirst())
+        // PANEL1 test seam: PowerControl against a recorded fake (nothing reaches the power system; see PowerSim).
+        if let i = argv.firstIndex(of: "--power-sim") { PowerSim.run(i + 1 < argv.count ? argv[i + 1] : "") }
+        // CONT7-PANEL test seam: the hand-off rows against fake task-state files (see HandoffSim).
+        if let i = argv.firstIndex(of: "--handoff-sim") { HandoffSim.run(i + 1 < argv.count ? argv[i + 1] : "") }
+        // ROUTE9 test seams: the site-rules section (SiteRoutesSim), the shared checks and the locked add/remove.
+        if let i = argv.firstIndex(of: "--site-routes-sim") { SiteRoutesSim.run(i + 1 < argv.count ? argv[i + 1] : "") }
+        if let i = argv.firstIndex(of: "--site-routes-validate") {
+            guard i + 1 < argv.count, let data = argv[i + 1].data(using: .utf8), let request = decodeSettingsObject(data) else { exit(2) }
+            SiteRoutesSim.out(["ok": true, "result": SiteRoutesState.normalize(request["siteRoutes"]).object])
+        }
+        if let i = argv.firstIndex(of: "--site-routes-mutation") {
+            guard i + 1 < argv.count, let data = argv[i + 1].data(using: .utf8), let operation = decodeSettingsObject(data),
+                  writeSiteRouteMutation(operation) else { SiteRoutesSim.out(["ok": false, "error": "site_routes_not_saved"]) }
+            SiteRoutesSim.out(["ok": true])
+        }
         if let i = argv.firstIndex(of: "--set") {
             guard i + 1 < argv.count, setMode(argv[i + 1]) else {
                 print("{\"ok\":false,\"error\":\"usage: cbmenu --set off|15|30|60|120|task|forever\"}"); exit(2)
@@ -2511,7 +3894,8 @@ enum CBMenu {
                                     "tabIdleMinutes": st.tabIdleMinutes, "notify": st.notify, "activityLog": st.activityLog,
                                     "inputMode": st.inputMode, "inputSpeed": st.inputSpeed, "claudeFeed": st.claudeFeed,
                                     "uiLanguage": st.uiLanguage,
-                                    "pagePrompt": st.pagePrompt.object]
+                                    "pagePrompt": st.pagePrompt.object,
+                                    "siteRoutes": SiteRoutesState.read().rules.map { $0.object }]   // ROUTE9
             if let d = try? JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]) { print(String(decoding: d, as: UTF8.self)) }
             exit(0)
         }
@@ -2584,7 +3968,8 @@ enum CBMenu {
         if argv.contains("--read-activity") {
             let items = readActivity().map { a -> [String: Any] in
                 ["t": a.t, "who": a.who, "tool": a.tool, "label": TOOL_LABEL[a.tool] ?? a.tool, "host": a.host ?? NSNull(), "ok": a.ok,
-                 "why": a.ok ? NSNull() : failureText(a.code)]
+                 "why": a.ok ? NSNull() : failureText(a.code), "ms": a.ms ?? NSNull(), "duration": a.ms.map(durationText) ?? NSNull(),
+                 "details": Dictionary(uniqueKeysWithValues: a.details.map { ($0.key, $0.value) })]
             }
             if let d = try? JSONSerialization.data(withJSONObject: items, options: [.sortedKeys]) { print(String(decoding: d, as: UTF8.self)) }
             exit(0)
@@ -2604,14 +3989,32 @@ enum CBMenu {
             ConversationSnapshot.write(argv[i + 1])
             exit(0)
         }
+        if let i = argv.firstIndex(of: "--snapshot-toast"), i + 1 < argv.count {
+            ToastSnapshot.write(argv[i + 1], argv: argv)
+            exit(0)
+        }
         if let i = argv.firstIndex(of: "--snapshot"), i + 1 < argv.count {
             Snapshot.write(argv[i + 1], argv: argv)
             exit(0)
         }
+        // A picture or test mode that reached here was not handled (no file argument): never become the live panel for it.
+        if argv.contains(where: { ["--handoff-sim", "--snapshot-toast", "--snapshot", "--snapshot-gui"].contains($0) }) { exit(2) }
+        // CONT7-PANEL (ruling r1 A1): `--open-handoff <pid> <handoffId>`, a hand-off waiting for the user's Continue. A running
+        // panel shows its toast and row (open-gui.json, read on its next tick); with none running this process becomes the
+        // panel (one instance; a deliberate start, unlike an unknown flag) and shows them itself.
+        var startupHandoff: (pid: Int32, handoffId: String)? = nil
+        if let i = argv.firstIndex(of: "--open-handoff") {
+            guard i + 2 < argv.count, let pid = Int32(argv[i + 1]), pid > 0, validHandoffId(argv[i + 2]) else {
+                print("{\"ok\":false,\"error\":\"usage: cbmenu --open-handoff <pid> <handoffId>\"}"); exit(2)
+            }
+            startupHandoff = (pid, argv[i + 2])
+        }
         // One panel at a time.
-        if let old = (try? String(contentsOfFile: PID_FILE, encoding: .utf8)).flatMap({ Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }),
-           old != getpid(), alive(old) {
-            if openConversations { writeJSON(BASE + "/open-gui.json", ["at": nowMs()]) }
+        if let panel = runningPanelPid() {
+            if let h = startupHandoff {
+                writeJSON(BASE + "/open-gui.json", ["at": Int64(nowMs()), "pid": Int(h.pid), "handoffId": h.handoffId])
+                print("{\"ok\":true,\"panel\":\(panel)}")
+            } else if openConversations { writeJSON(BASE + "/open-gui.json", ["at": nowMs()]) }
             exit(0)
         }
         try? FileManager.default.createDirectory(atPath: BASE, withIntermediateDirectories: true)
@@ -2629,7 +4032,167 @@ enum CBMenu {
             s.resume()
             sources.append(s)
         }
+        if let h = startupHandoff { m.handoffOpen = (h.pid, h.handoffId, nowMs()) }   // CONT7-PANEL: shown once the run loop runs
         app.run()
+    }
+}
+
+/// `cbmenu --power-sim <scenario.json>` (test/display-panel.test.mjs): the production PowerControl and KeepAwakeResolver
+/// against a recorded fake PowerSystem — no assertion, command or notification reaches the system. Its files live where
+/// CHROME_BRIDGE_DISPLAY_OFF and CHROME_BRIDGE_LOCK say (both required, so a run never writes the real ones).
+/// Scenario: {"steps": [{"op": …}, …]}; the output: {"ok", "calls": [what reached the fake], "states": [after each step]}.
+final class FakePowerSystem: PowerSystem {
+    var clock: Double
+    var calls: [[String: Any]] = []
+    var createOK: [String: Bool] = ["display": true, "system": true]
+    var held: [IOPMAssertionID: String] = [:]
+    var nextID: IOPMAssertionID = 100
+    var idle: Double? = 3600
+    var battery: Bool? = false
+    var alivePids = Set<Int32>()
+    /// What `pmset -g` prints: SleepDisabled 1/0, or no such line (nil); pmsetRaw replaces the whole output.
+    var sleepDisabled: Int? = 0
+    var pmsetRaw: String? = nil
+    var pmsetCode: Int32 = 0
+    /// The administrator prompt: allow | cancel | deny | noeffect | timeout.
+    var admin = "allow"
+    var displaySleepCode: Int32 = 0
+    var screenLockOut = "screenLock is off"
+    var deferRuns = false
+    var pending: [() -> Void] = []
+    init(clock: Double) { self.clock = clock }
+    static func kind(_ type: String) -> String { type == PowerControl.displayType ? "display" : type == PowerControl.systemType ? "system" : type }
+    func now() -> Double { clock }
+    func createAssertion(_ type: String, _ name: String) -> IOPMAssertionID? {
+        let k = FakePowerSystem.kind(type), ok = createOK[k] ?? false
+        calls.append(["op": "create", "type": k, "ok": ok])
+        guard ok else { return nil }
+        nextID += 1
+        held[nextID] = k
+        return nextID
+    }
+    func releaseAssertion(_ id: IOPMAssertionID) { calls.append(["op": "release", "type": held.removeValue(forKey: id) ?? "unknown"]) }
+    func declareUserActivity(_ previous: IOPMAssertionID) -> IOPMAssertionID {
+        calls.append(["op": "declare"])
+        if previous != 0 { return previous }
+        nextID += 1
+        held[nextID] = "activity"
+        return nextID
+    }
+    func run(_ argv: [String], timeout: Double, done: @escaping ((code: Int32, out: String)?) -> Void) {
+        calls.append(["op": "run", "argv": argv])
+        let r: (code: Int32, out: String)?
+        if argv == PowerCommand.readPower {
+            r = (pmsetCode, pmsetRaw ?? "System-wide power settings:\n" + (sleepDisabled.map { " SleepDisabled\t\t\($0)\n" } ?? "") + "Currently in use:\n sleep                0\n")
+        } else if argv == PowerCommand.displaySleep {
+            r = (displaySleepCode, "")
+        } else if argv == PowerCommand.readScreenLock {
+            r = (0, "2026-11-07 12:00:00.000 sysadminctl[1:2] " + screenLockOut + "\n")
+        } else if argv == PowerCommand.lidOn || argv == PowerCommand.lidOff {
+            switch admin {
+            case "allow": sleepDisabled = argv == PowerCommand.lidOn ? 1 : 0; r = (0, "")
+            case "noeffect": r = (0, "")
+            case "cancel": r = (1, "0:93: execution error: User canceled. (-128)\n")
+            case "deny": r = (1, "0:93: execution error: The administrator user name or password was incorrect. (-60007)\n")
+            default: r = nil
+            }
+        } else {
+            r = (127, "")
+        }
+        if deferRuns { pending.append { done(r) } } else { done(r) }
+    }
+    func idleSeconds() -> Double? { idle }
+    func onBattery() -> Bool? { battery }
+    func alive(_ pid: Int32) -> Bool { alivePids.contains(pid) }
+    func notify(_ text: String) { calls.append(["op": "notify", "text": text]) }
+}
+
+enum PowerSim {
+    static func fail(_ why: String) -> Never {
+        if let d = try? JSONSerialization.data(withJSONObject: ["ok": false, "error": why]) { print(String(decoding: d, as: UTF8.self)) }
+        exit(2)
+    }
+    static func run(_ path: String) -> Never {
+        let env = ProcessInfo.processInfo.environment
+        guard !(env["CHROME_BRIDGE_DISPLAY_OFF"] ?? "").isEmpty, !(env["CHROME_BRIDGE_LOCK"] ?? "").isEmpty else {
+            fail("power-sim needs CHROME_BRIDGE_DISPLAY_OFF and CHROME_BRIDGE_LOCK")
+        }
+        guard let d = FileManager.default.contents(atPath: path), let sc = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+              let steps = sc["steps"] as? [[String: Any]] else { fail("usage: cbmenu --power-sim <scenario.json>") }
+        let fake = FakePowerSystem(clock: nowMs())
+        var pc = PowerControl(fake)
+        var keep = KeepAwakeResolver()
+        var states: [[String: Any]] = []
+        let num = { (s: [String: Any], k: String, d: Double) in jsonNum(s[k]) ?? d }
+        func tick(_ s: [String: Any]) {
+            fake.clock += num(s, "advance", 1000)
+            let want = keep.resolve(now: fake.clock, taskCount: Int(num(s, "tasks", 0))).want
+            pc.update(keep: want, notify: jsonBool(s["notify"]) ?? true)
+        }
+        for s in steps {
+            let op = s["op"] as? String ?? ""
+            switch op {
+            case "set":
+                if let v = s["createDisplay"] as? String { fake.createOK["display"] = v == "ok" }
+                if let v = s["createSystem"] as? String { fake.createOK["system"] = v == "ok" }
+                if s.keys.contains("idle") { fake.idle = jsonNum(s["idle"]) }
+                if s.keys.contains("battery") { fake.battery = jsonBool(s["battery"]) }
+                if s.keys.contains("sleepDisabled") { fake.sleepDisabled = jsonNum(s["sleepDisabled"]).map { Int($0) } }
+                if s.keys.contains("pmsetRaw") { fake.pmsetRaw = s["pmsetRaw"] as? String }
+                if let v = jsonNum(s["pmsetCode"]) { fake.pmsetCode = Int32(v) }
+                if let v = s["admin"] as? String { fake.admin = v }
+                if let v = jsonNum(s["displaySleepCode"]) { fake.displaySleepCode = Int32(v) }
+                if let v = s["screenLockOut"] as? String { fake.screenLockOut = v }
+                if let v = jsonBool(s["deferRuns"]) { fake.deferRuns = v }
+                if let v = s["alive"] as? [NSNumber] { fake.alivePids = Set(v.map { $0.int32Value }) }
+            case "tick": tick(s)
+            case "ticks": for _ in 0..<Int(num(s, "count", 1)) { tick(s) }
+            case "advance": fake.clock += num(s, "advance", 1000)
+            case "press": pc.toggleDisplayOff()
+            case "lid": pc.toggleLid()
+            case "refresh": pc.refreshNow()
+            case "keep": setMode(s["mode"] as? String ?? "off", now: fake.clock)
+            case "leave": pc.leave(endMode: true)
+            case "handover": pc.leave(endMode: false)
+            case "restart": pc = PowerControl(fake); keep = KeepAwakeResolver()   // the rebuilt panel: nothing kept in memory
+            case "flush": let p = fake.pending; fake.pending = []; p.forEach { $0() }
+            case "worker":
+                // A SCREEN1 worker's stamp file (src/power.js publish), alive unless "alive": false.
+                let pid = Int32(num(s, "pid", 4242))
+                var o: [String: Any] = ["pid": Int(pid), "at": Int64(fake.clock), "ownInputEnd": Int64(fake.clock + num(s, "ownInputEndIn", -100_000)),
+                                        "sleptGeneration": Int(num(s, "sleptGeneration", 0))]
+                if let raw = s["raw"] as? [String: Any] { o = raw }
+                writePrivateJSON(DISPLAY_OFF_WORKERS + "/\(pid).json", o)
+                if jsonBool(s["alive"]) ?? true { fake.alivePids.insert(pid) } else { fake.alivePids.remove(pid) }
+            case "lock":
+                // An agent's hold: the input lock with its owner (src/lock.js), `sinceAgo` ms old.
+                let pid = Int32(num(s, "pid", 4242))
+                try? FileManager.default.createDirectory(atPath: INPUT_LOCK_DIR, withIntermediateDirectories: true)
+                writeJSON(INPUT_LOCK_DIR + "/owner.json", ["pid": Int(pid), "since": Int64(fake.clock - num(s, "sinceAgo", 0)), "label": "click", "token": "sim"])
+                if jsonBool(s["alive"]) ?? true { fake.alivePids.insert(pid) }
+            case "unlock": try? FileManager.default.removeItem(atPath: INPUT_LOCK_DIR)
+            case "realCreate":
+                // The production adapter's result check, with a stub that writes an id whatever it returns.
+                let ret: IOReturn = (s["returns"] as? String) == "success" ? kIOReturnSuccess : IOReturn(bitPattern: 0xE00002E2)
+                let real = RealPowerSystem(create: { _, _, _, id in id.pointee = 77; return ret })
+                fake.calls.append(["op": "realCreate", "id": real.createAssertion(PowerControl.systemType, "MyChrome power-sim").map { Int($0) } ?? NSNull()])
+            case "state":
+                // What another writer (a SCREEN1 worker, an older file) left in display-off.json.
+                if let o = s["json"] as? [String: Any] { writePrivateJSON(DISPLAY_OFF_FILE, o) }
+                else if let t = s["text"] as? String { try? t.write(toFile: DISPLAY_OFF_FILE, atomically: true, encoding: .utf8) }
+            default: fail("unknown step: \(op)")
+            }
+            states.append(["op": op, "now": Int64(fake.clock), "view": pc.view.object,
+                           "held": ["display": pc.displayHeld, "system": pc.systemHeld],
+                           "file": (FileManager.default.contents(atPath: DISPLAY_OFF_FILE).flatMap { try? JSONSerialization.jsonObject(with: $0) }) ?? NSNull(),
+                           "lidRecord": readJSON(LID_RECORD_FILE) ?? NSNull(), "keepMode": readJSON(MODE_FILE)?["mode"] ?? NSNull(),
+                           "done": readDoneGeneration(),
+                           "calls": fake.calls.count])
+        }
+        let out: [String: Any] = ["ok": true, "calls": fake.calls, "states": states]
+        guard let data = try? JSONSerialization.data(withJSONObject: out, options: [.sortedKeys]) else { fail("output") }
+        print(String(decoding: data, as: UTF8.self))
+        exit(0)
     }
 }
 
@@ -2688,11 +4251,34 @@ enum Snapshot {
             m.activity = (0..<14).map { i in
                 ActivityItem(id: i, t: now - Double(i) * 7 * 60_000 - (i > 9 ? 20 * 3600_000 : 0), who: i % 3 == 2 ? "Codex · demo" : "Claude Code · demo",
                              color: i % 3 == 2 ? 1 : 0, tool: tools[i % tools.count], host: hosts[i % hosts.count],
-                             ok: i != 4 && i != 11, code: i == 4 ? "site_blocked" : i == 11 ? "user_cancelled" : nil)
+                             ok: i != 4 && i != 11, code: i == 4 ? "site_blocked" : i == 11 ? "user_cancelled" : nil,
+                             ms: [320, 1840, 95, 2600, 410, 12_400][i % 6],
+                             details: i == 4 ? [("code", "site_blocked"), ("inputDelivery", "not_sent"), ("stage", "site_gate")] : [])
             } + [ActivityItem(id: 99, t: now - 2 * 60_000, who: "Claude Code · demo", color: 0, tool: "auto_close", host: "shop.example.org", ok: true, code: "idle")]
             m.activity.sort { $0.t > $1.t }
         }
-        m.holding = m.mode != "off"
+        if argv.contains("--activity-open") { m.openActivity = 4 }
+        HandoffDemo.apply(m, argv)   // CONT7-PANEL: --handoffs demo|files
+        // PANEL1: the display-off and lid states, as codes (the panel words them).
+        let value = { (flag: String) in argv.firstIndex(of: flag).flatMap { $0 + 1 < argv.count ? argv[$0 + 1] : nil } }
+        m.power.lidRead = true
+        m.power.lid = 0
+        m.power.screenLock = "off"
+        if let d = value("--display-off") { m.power.displayOff = d }
+        if let l = value("--screen-lock") { m.power.screenLock = l }
+        switch value("--lid") {
+        case "on": m.power.lid = 1; m.power.lidByPanel = true
+        case "outside": m.power.lid = 1
+        case "unknown": m.power.lid = nil
+        case "reading": m.power.lidRead = false
+        default: break
+        }
+        if argv.contains("--battery") { m.power.onBattery = true }
+        if argv.contains("--lid-busy") { m.power.lidBusy = true }
+        m.power.lidNote = value("--lid-note")
+        m.power.displayOffError = value("--display-off-error")
+        if argv.contains("--hold-error") { m.power.holdError = "refused" }
+        m.holding = m.mode != "off" && m.power.displayOff == "off"
         m.until = nowMs() + 42 * 60_000
         m.now = nowMs()
         switch argv.firstIndex(of: "--habits").flatMap({ $0 + 1 < argv.count ? argv[$0 + 1] : nil }) {

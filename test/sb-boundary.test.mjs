@@ -290,6 +290,7 @@ struct NativeInputProbeError: Error { let code: String; let message: String; var
 func nativePageContent(pid: pid_t, expectedWindow: Int) throws -> [String: Any] { unreachable("axcontent") }
 func nativeInputProbe(pid: pid_t, expectedWindow: Int, point: CGPoint?) throws -> [String: Any] { unreachable("axinput") }
 func nativeDialogCommand(_ args: [String]) -> Never { unreachable("dialog") }
+func windowProfilesCommand(_ args: [String]) -> Never { unreachable("windowprofiles") }
 ${phaseVars ?? '// phase variables missing'}
 ${cliBoundary ?? '// chromectl boundary missing'}
 ${dispatch ?? '// dispatch region missing'}

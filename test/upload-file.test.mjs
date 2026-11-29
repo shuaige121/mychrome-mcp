@@ -143,6 +143,7 @@ function fakeBridge() {
     listTabs: async () => ({ ok: true, frontmost: 'Google Chrome', chromePid: 42,
       windows: [{ id: 1, index: 1, minimized: false, tabs: [{ id: 5, url: pg.w.location.href, title: 't', active: true }] }] }),
     pageDialog: async () => { log.push('pageDialog'); return { ok: true, open: false, known: true }; },
+    systemDialogProbe: async () => ({ systemDialog: false }),   // SYSDLG7: never the real window list
     answerDialog: async () => { throw new Error('answerDialog reached in a test'); },
     ensureScreenAwake: async () => ({ woke: false, displays: 1, locked: false }),
     axInput: async () => ({ ok: true, frontmost: true, windowMatches: true, nodeFound: true,
@@ -160,6 +161,7 @@ function fakeBridge() {
     capturePageContent: async () => { throw new Error('capturePageContent reached in a test'); },
     ocrImage: async () => { throw new Error('ocrImage reached in a test'); },
     profiles: async () => ({ ok: true, default: 'Default', profiles: [] }),
+    windowProfiles: async () => null,   // PROF9: the window → profile read is not known here
     observePagePrompts: async () => ({ status: 'unavailable', reason: 'fixture_observer_disabled' }),
     disposePagePromptObserver: async () => {},
     evalInPage: async (src) => {
@@ -281,13 +283,13 @@ async function check(name, fn) {
 
 console.log('upload_file (jsdom page + the helper in DRY-RUN; nothing posted)');
 
-await check('tool definition: upload_file takes marker + path, and the 19 tools stay within 15,000 characters', async () => {
+await check('tool definition: upload_file takes marker + path, and the 19 tools (TIER1: site_route no longer served) stay within 15,000 characters', async () => {
   const tools = idx.__toolsForTests();
   const tool = tools.find(t => t.name === 'upload_file');
   assert.ok(tool, 'upload_file is listed');
   assert.deepEqual(tool.inputSchema.required, ['marker', 'path']);
   assert.equal(tool.inputSchema.additionalProperties, false);
-  assert.equal(tools.length, 19);
+  assert.equal(tools.length, 19);   // TIER1: site_route retired (was 20)
   assert.ok(JSON.stringify(tools).length <= 15000);
 });
 

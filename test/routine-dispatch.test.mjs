@@ -8,13 +8,14 @@ import vm from 'node:vm';
 import { createRoutineIntegration, ROUTINE_ACTIONS } from '../src/routine-integration.js';
 import { runInputAction } from '../src/guard.js';
 import { RoutineError, routineMessage } from '../src/routine-runner.js';
+import * as RECEIPT from '../src/receipt.js';   // TRIM1: the refusal renderer persist / callToolInner call
 
 const source = await readFile(new URL('../src/index.js', import.meta.url), 'utf8');
 const guardSource = await readFile(new URL('../src/guard.js', import.meta.url), 'utf8');
 function productionFunction(name, code = source) {
   const start = code.search(new RegExp(`(?:async )?function ${name}\\(`));
   assert.ok(start >= 0, `production function ${name}`);
-  return (name === 'callToolInner' ? 'function noticeTerminalRefusal() {}\n' : '') + code.slice(start, code.indexOf('\n}', start) + 2);
+  return (name === 'callToolInner' ? 'function noticeTerminalRefusal() {}\nasync function withCurrentPage(_name, args) { return args; }\n' : '') + code.slice(start, code.indexOf('\n}', start) + 2);
 }
 const observedStart = source.indexOf('  const observedAction = async (session, prep, ctx, pre) => {', source.indexOf('async function inputActionRun('));
 const observedEnd = source.indexOf('\n  const ops = {', observedStart);
@@ -56,13 +57,14 @@ function fixture() {
     boundsRect: b => ({ x: b.left, y: b.top, w: b.width, h: b.height }),
     presenceBusy: () => null, ledgerTail: async () => '', pauseGate: async () => {}, touchTab: async () => {},
     RoutineError, routineMessage, BridgeError: class extends Error {}, noteOutcome: () => {},
-    FALLBACK_CODES: new Set(), goneTabNote: () => '', setupHint: () => '',
+    FALLBACK_CODES: new Set(), goneTabNote: () => '', setupHint: () => '', RECEIPT,
     readPage: async () => 'Synthetic read', click: async () => { state.directActions++; return 'Synthetic click'; },
     recoverNativeMenu: async () => 'Synthetic native menu recovered',
     B: { pageDialog: async target => {
         if (target) for (const key of ['tabId', 'windowId', 'chromePid', 'cgWindow']) assert.equal(target[key], nativeTarget[key]);
         state.dialogProbes++;
-        return { ok: true, known: true, open: true, title: 'fixture.test', buttons: ['OK'], texts: [], hasField: true, identity: dialogIdentity };
+        // BLOCKER1: the helper's inspection names what the dialog is (here a page's own).
+        return { ok: true, known: true, open: true, title: 'fixture.test', buttons: ['OK'], texts: [], hasField: true, identity: dialogIdentity, blocker: 'page_js_dialog' };
       },
       chromeInfo: async tab => { assert.equal(tab, 7); return nativeTarget; },
       answerDialog: async (button, _text, identity, {native}) => {
@@ -114,57 +116,46 @@ async function nativeFixture(f, action, { handoff = false, prepare = null, befor
   }, observed).catch(error => { f.state.nativeError = error; throw error; });
 }
 
-test('MCP run cancellation reaches the background runner before any action is dispatched', async () => {
-  const f = fixture(), caller = new AbortController();
-  f.state.holdInspect = deferred(); f.state.inspectEntered = deferred();
-  const pending = f.request('routines', f.runArgs('run', 'caller-cancel'), caller.signal);
-  await f.state.inspectEntered.promise; caller.abort(); f.state.holdInspect.resolve();
-  const result = await pending;
-  assert.equal(result.structuredContent.result.status, 'cancelled'); assert.equal(f.state.actions, 0);
-});
-
-test('already cancelled MCP run refuses before looking up or executing the routine', async () => {
-  const f = fixture(), caller = new AbortController(); caller.abort();
-  const result = await f.request('routines', f.runArgs('run', 'already-cancelled'), caller.signal);
-  assert.equal(result.isError, true); assert.equal(result.structuredContent.error.code, 'cancelled');
+// CATALOG1 (docs/catalog1-design.md decision 3): the MCP `routines` tool is gone (site_flow took its place); the GUI's
+// 「网站流程」 runs routines through ROUTINES.query (gui-ipc 'routine'), the same runner and guarded input path.
+test('routines is no longer an MCP tool: a routines call is unknown_tool and starts nothing; the GUI entry still runs the routine', async () => {
+  const f = fixture();
+  const result = await f.request('routines', f.runArgs('run', 'mcp-gone'));
+  assert.equal(result.isError, true); assert.match(result.content[0].text, /未知的工具/);
   assert.equal(f.integration.runner.busy(), null); assert.equal(f.state.actions, 0);
+  const gui = await f.integration.query(f.runArgs('run', 'gui-run'));
+  assert.equal(gui.status, 'completed'); assert.equal(f.state.actions, 1);
 });
 
-test('cancelling a conflicting nonce request cannot cancel the original accepted run', async () => {
+test('a conflicting nonce from the GUI entry is refused and cannot touch the original accepted run', async () => {
   const f = fixture(); f.state.holdInspect = deferred();
-  await f.request('routines', f.runArgs('start', 'exact-intent'));
-  const caller = new AbortController(), query = f.integration.query;
-  // Model a cancellation notification during the async query acknowledgement.
-  // It must bind to this request's validated intent, not an existing nonce alone.
-  f.integration.query = payload => { const result = query(payload); queueMicrotask(() => caller.abort()); return result; };
-  const conflict = await f.request('routines', { ...f.runArgs('run', 'exact-intent'), params: { input_1: 'Different request' } }, caller.signal);
-  assert.equal(conflict.structuredContent.error.code, 'nonce_conflict');
-  f.integration.query = query; f.state.holdInspect.resolve();
-  const original = await query(f.runArgs('run', 'exact-intent'));
+  await f.integration.query(f.runArgs('start', 'exact-intent'));
+  await assert.rejects(f.integration.query({ ...f.runArgs('run', 'exact-intent'), params: { input_1: 'Different request' } }), e => e.code === 'nonce_conflict');
+  f.state.holdInspect.resolve();
+  const original = await f.integration.query(f.runArgs('run', 'exact-intent'));
   assert.equal(original.status, 'completed'); assert.equal(f.state.actions, 1);
 });
 
-test('MCP start releases its caller binding after delivery; later cancellation uses explicit stop', async () => {
-  const f = fixture(), caller = new AbortController(); f.state.holdInspect = deferred();
-  const started = await f.request('routines', f.runArgs('start', 'background'), caller.signal);
-  assert.equal(started.structuredContent.result.status, 'running'); caller.abort();
-  const status = await f.request('routines', { action: 'status', nonce: 'background' });
-  assert.equal(status.structuredContent.result.status, 'running');
-  const stopped = await f.request('routines', { action: 'stop', nonce: 'background' });
-  assert.equal(stopped.structuredContent.result.runId, started.structuredContent.result.runId);
+test('a GUI start returns at once; status and stop by nonce reach the same run', async () => {
+  const f = fixture(); f.state.holdInspect = deferred();
+  const started = await f.integration.query(f.runArgs('start', 'background'));
+  assert.equal(started.status, 'running');
+  assert.equal((await f.integration.query({ action: 'status', nonce: 'background' })).status, 'running');
+  const stopped = await f.integration.query({ action: 'stop', nonce: 'background' });
+  assert.equal(stopped.runId, started.runId);
   f.state.holdInspect.resolve();
   const terminal = await f.integration.query(f.runArgs('run', 'background'));
   assert.equal(terminal.status, 'cancelled'); assert.equal(f.state.actions, 0);
 });
 
-test('active routine blocks ordinary input, while MCP reads/status/stop remain available', async () => {
+test('an active GUI routine blocks ordinary MCP input, while MCP reads stay available', async () => {
   const f = fixture(); f.state.holdInspect = deferred();
-  await f.request('routines', f.runArgs('start', 'busy'));
+  await f.integration.query(f.runArgs('start', 'busy'));
   assert.equal((await f.request('click', { tab: 7, marker: 1 })).isError, true);
   assert.equal(f.state.directActions, 0);
   assert.notEqual((await f.request('read_page', { tab: 7 })).isError, true);
-  assert.equal((await f.request('routines', { action: 'status', nonce: 'busy' })).structuredContent.result.status, 'running');
-  await f.request('routines', { action: 'stop', nonce: 'busy' }); f.state.holdInspect.resolve();
+  assert.equal((await f.integration.query({ action: 'status', nonce: 'busy' })).status, 'running');
+  await f.integration.query({ action: 'stop', nonce: 'busy' }); f.state.holdInspect.resolve();
   assert.equal((await f.integration.query(f.runArgs('run', 'busy'))).status, 'cancelled');
 });
 
@@ -299,8 +290,8 @@ test('overlapping user waits release the short-write queue but retain runner exc
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(newerEntered, true, 'the second wait must not wait for the first user response');
     assert.equal(f.c.ORDINARY_INPUTS, 2);
-    const run = await f.request('routines', f.runArgs('run', 'during-waits'));
-    assert.equal(run.structuredContent.result.code, 'routine_busy'); assert.equal(f.state.actions, 0);
+    const run = await f.integration.query(f.runArgs('run', 'during-waits'));   // CATALOG1: the GUI entry (no MCP routines tool)
+    assert.equal(run.code, 'routine_busy'); assert.equal(f.state.actions, 0);
     assert.equal(f.state.records.filter(record => record.kind === 'barrier' && record.tool === 'wait_for_user').length, 2);
   } finally { olderGate.resolve(); newerGate.resolve(); await Promise.all([older, newer]); }
   assert.equal(f.c.ORDINARY_INPUTS, 0);

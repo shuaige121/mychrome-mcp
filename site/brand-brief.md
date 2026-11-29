@@ -8,7 +8,7 @@ For people who browse in Chrome as usual and want to bring their AI assistant in
 
 **Chinese:** the Chinese tagline is on the [Chinese homepage](https://shuaige121.github.io/mychrome-mcp/zh/).
 
-The central story is shared work on the same page: the user asks for help, AI carries out the authorized task, a password or verification code goes back to the user, and AI rereads the page and resumes the original task after an explicit instruction to continue. Reading the page is how the assistant finds its place in the task, not the whole product promise.
+The central story is shared work on the same page: the user asks for help, AI carries out the authorized task, a password or verification code goes back to the user, and AI rereads the page and resumes the original task after the user clicks Continue in MyChrome. Reading the page is how the assistant finds its place in the task, not the whole product promise.
 
 Personal input habits are a main benefit. Users can choose typing or paste, tune the pace of keyboard, pointer and scrolling actions, and optionally sample their own keyboard and mouse rhythm. Describe habit sampling as an experimental statistical fit used for subsequent input, with use, resample and delete controls. Do not describe a complete behavioral clone or promise freedom from detection, 403 responses or account restrictions.
 
@@ -23,7 +23,7 @@ Use the user's actual kinds of requests: organize their LinkedIn page, check whe
 - During takeover there is one shared pointer and keyboard. Double Esc cancels the active agent; global pause prevents new input actions.
 - Input modes include task-selected input, key-by-key typing and paste. Speed settings run from 0.5× to 3× and affect typing, pointer movement and scrolling.
 - Optional experimental **My operation habits** sampling lasts three minutes and fits rhythm statistics. Insufficient samples retain default parameters. It stores statistics rather than typed text or screen video.
-- Passwords, verification codes and normal steps requiring the user are handed back. Resume the original task only after the user explicitly says to continue. Access denial and rate limits require stopping and reporting the actual restriction.
+- Passwords, verification codes and normal steps requiring the user are handed back. Input on a handed-back tab resumes only after the user clicks Continue in MyChrome or accepts the AI client's continue dialog; a chat reply alone does not count. Access denial and rate limits require stopping and reporting the actual restriction.
 - Website routine recording is on by default. It stores local action metadata; fresh typed and selected values are supplied for each run. Page or target changes stop replay. Routine completion is not independent proof of a business outcome.
 - No guaranteed website compatibility, task success, time/token savings, search ranking, reviews or usage counts.
 

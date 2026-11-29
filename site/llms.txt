@@ -1,6 +1,6 @@
 # MyChrome
 
-> MyChrome is a local MCP server with a native macOS app. It lets Codex, Claude Code and other local stdio MCP clients work in the Google Chrome you already use, with your existing tabs, signed-in accounts and real mouse and keyboard.
+> MyChrome is a local MCP server with a native macOS app. It lets Codex, Claude Code and other local stdio MCP clients work in the Google Chrome you already use, with your existing tabs, signed-in accounts and, by default, the real mouse and keyboard.
 
 ## Pages and source
 
@@ -12,15 +12,15 @@
 - [Chinese FAQ](https://shuaige121.github.io/mychrome-mcp/zh/faq.html)
 - [mychrome-mcp source repository, MIT License](https://github.com/shuaige121/mychrome-mcp)
 
-## When to use MyChrome vs. other browser tools
+## How pages are opened
 
-Use an API or web fetch first for public pages; use headless Playwright first for JavaScript pages without a login. Use MyChrome when your own Google Chrome, login or shared page matters.
+MyChrome's instructions tell the assistant to open web pages with `open_tab`; MyChrome decides how each page opens. With the default settings, every page opens in your Chrome with a brief takeover. An optional background browser, off by default, can open pages that are not on MyChrome's site list in a separate headless Google Chrome, without your screen, mouse, keyboard, Chrome profile, cookies or logins. A page you already have open is used on that exact tab.
 
 ## Setup and boundaries
 
 - **Setup:** Apple Silicon, macOS 13+, Google Chrome in /Applications, native arm64 Node.js (24+ recommended; 20.19+ and 22.13+ supported), Git and Xcode Command Line Tools. Install from source with `bash scripts/setup.sh`; use `--instructions` for client connection commands. Setup does not change client configuration or grant permissions. Not published to npm.
 - **Page access:** No extension, remote debugging port or separate browser profile. Page reading uses Chrome’s “Allow JavaScript from Apple Events” setting.
-- **Handoff:** Name the page and authorized outcome in the original conversation. The assistant reads first and checks the result. Passwords and verification codes come back to you; explicitly say “continue”, then the assistant should reread. Continuation follows assistant instructions; MyChrome does not enforce a cross-client continuation gate.
+- **Handoff:** Name the page and authorized outcome in the original conversation. The assistant reads first and checks the result. Passwords and verification codes come back to you; then click Continue in MyChrome or accept your AI client's continue dialog. Until then MyChrome refuses input on that tab; a chat reply alone does not count. The assistant rereads the page before resuming.
 - **Limits:** At a CAPTCHA or bot check, stop and hand over; do not solve it. On access denial or rate limits, stop and report, without switching tools to get around it. Compatibility depends on the site, account permissions and current page.
 - **Control:** Ordinary physical input is intercepted during takeover. The card shows task, steps, time left and speed. Press Esc twice within 0.8 seconds to stop; another takeover needs a new instruction. Stopping does not undo sent actions. The pause control blocks input from all connections. Physical actions queue; reads can run together.
 - **Pace:** Choose follow-task, key-by-key or paste input and speed from 0.5× to 3×. Optional personal input habit sampling is experimental: a 3-minute sample keeps only local timing statistics. It is not a behavioural clone and does not guarantee site acceptance.

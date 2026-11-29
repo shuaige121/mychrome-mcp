@@ -573,6 +573,8 @@ final class Session {
     func pumpNative()throws{model.clock += 0.001;try checkStop(true)}
     func drainControl(){}
     func recordMonitorDisabled(_ e:MonitorEvent){excluded("monitor disabled") as Void}
+    // TAKE8: checkNative re-arms a disabled tap during a hold; the inert taps here never read disabled.
+    func rearmTaps(_ e:MonitorEvent)->Bool{excluded("tap re-arm")}
     func cursor()->CGPoint{model.cursor}
     func frontPid()->pid_t?{model.front}
     func topWindow(at p:CGPoint)->Int?{model.top}

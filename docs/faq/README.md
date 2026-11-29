@@ -4,7 +4,7 @@
 
 ## What is MyChrome?
 
-MyChrome lets you bring your AI assistant into the Chrome page you're already using when you need a hand. It can work on the task, hand control back when a step needs you, and resume after you explicitly tell it to continue. It runs as a local MCP server and native macOS app, using Chrome Apple Events and real mouse and keyboard input. No Chrome extension or debugging port is needed.
+MyChrome lets you bring your AI assistant into the Chrome page you're already using when you need a hand. It can work on the task, hand control back when a step needs you, and resume after you click Continue in MyChrome. It runs as a local MCP server and native macOS app, using Chrome Apple Events and, by default, real mouse and keyboard input. No Chrome extension or debugging port is needed.
 
 ## Which computers and clients work?
 
@@ -24,7 +24,7 @@ Yes, it operates your installed Chrome. Give the page title or URL in your exist
 
 Keep browsing normally. When you want help, tell your assistant which open page to use and what to do, referring to details already in the conversation. It should read the current page, carry out the authorized steps and check the result. It asks if the target is unclear, information is missing or a new decision is needed. [Start with your open page](../getting-started.md#5-continue-with-your-open-page).
 
-For a password, verification code or challenge you can complete, take over that step and explicitly tell the assistant to continue afterward. It should reread the page and pick up the original task. [Handoff and site access](what-happens-at-a-captcha.md).
+For a password, verification code or challenge you can complete, take over that step, then click Continue in MyChrome or accept your AI client's continue dialog. A reply in the chat alone does not count. The assistant rereads the page and picks up the original task. [Handoff and site access](what-happens-at-a-captcha.md).
 
 ## Can it use my typing and mouse habits?
 
@@ -56,7 +56,7 @@ The project is open source under the [MIT License](../../LICENSE). Your AI clien
 
 ## Should I use it for every page?
 
-Choose the tool that fits the task. Public information often needs only an API or web fetch; headless browser automation suits JavaScript pages without your personal session. MyChrome is useful when your existing Chrome context or shared page matters. [Choosing a browser tool](mychrome-or-playwright.md).
+MyChrome's instructions tell your assistant to open web pages with `open_tab`, and MyChrome decides how each page opens. With the default settings, every page opens in your Chrome with a brief takeover. An optional background browser, off by default, can open pages that are not on MyChrome's site list without using your screen, mouse or keyboard. [How pages are opened](mychrome-or-playwright.md).
 
 ## Does it always save tokens?
 

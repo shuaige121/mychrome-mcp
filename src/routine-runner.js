@@ -1,5 +1,6 @@
 /** Deterministic routine execution. The adapter is the existing guarded browser input path. */
 import { createHash, randomUUID } from 'node:crypto';
+import { ROUTINE_DELIVERY, routineStepFacts, routineDeliveryOf } from './settings.js';
 
 const TOOLS = new Set(['click', 'hover', 'type_text', 'select_option', 'press_key', 'scroll']);
 const KEYS = new Set(['escape', 'enter', 'tab', 'up', 'down', 'left', 'right', 'home', 'end', 'pageup', 'pagedown', 'space', 'backspace']);
@@ -11,6 +12,15 @@ export class RoutineError extends Error {
 const fail = code => { throw new RoutineError(code); };
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const ownValue = (value, key) => {
+  if (value === null || typeof value !== 'object') return undefined;
+  try { const d = Object.getOwnPropertyDescriptor(value, key); return d && Object.hasOwn(d, 'value') ? d.value : undefined; } catch { return undefined; }
+};
+/** ROUTINE1: what the adapter reported about one step's action (`facts`: its `step` on a return, its `routineStep` on a
+ * throw), validated (settings.js routineStepFacts). An action that threw without facts reads unknown: it may have sent input. */
+function noteStep(run, step, tool, ok, facts) {
+  run.steps.push(routineStepFacts(facts, { step, tool, ok, maxStep: run.total }) ?? { step, tool, ok, inputDelivery: 'unknown' });
+}
 export function routinePage(snapshot) {
   if (!snapshot?.page || snapshot.replayable === false) fail(snapshot?.reason || 'page_unavailable');
   return { ...snapshot.page, fingerprint: digest(snapshot.view ?? []) };
@@ -37,6 +47,10 @@ const publicMessages = {
   missing_parameter: '请填写流程需要的输入参数。',
   routine_busy: '已有流程正在运行，请先等待或停止它。',
   recording_unavailable: '流程记录暂时不可用，本次执行结果未写入记录。',
+  // CONT7-INTEG: the tab was handed to the user (wait_for_user); its hand-off waits for the user's Continue or the read after it.
+  handoff_pending: '这个页面正交给用户处理，流程已停下，没有发送输入。',
+  continuation_required: '这个页面已交给用户处理，用户还没有在 MyChrome 点「继续」（或在对话框里选继续）；流程已停下，没有发送输入。',
+  continuation_read_required: '用户已确认继续，但之后还没有用 read_page 核对过这个页面；流程已停下，没有发送输入。',
 };
 /** DQ: the dialog's owner tab, named the way a read refusal names it (dialogNote). `who`: mine | agent | user. */
 const DIALOG_WHO = {
@@ -107,15 +121,24 @@ export function createRoutineRunner({ store, adapter, onChange = () => {}, maxRu
   const runs = new Map(), nonces = new Map();
   let active = null;
   const hasPending = () => [...nonces.values()].some(entry => !entry.runId && !entry.error);
+  // ROUTINE1: `delivery` (did any step send its requested input) and `steps` (each acted step's finite facts). A receipt
+  // carried from an older worker has neither and gains neither: its delivery is not known here, never "not_sent".
+  // r1 A1: a step whose action has not settled yet (`run.acting`) may already have sent its input: it counts as unknown
+  // (an earlier step's sent stays sent); its facts join `steps` once the action settles.
   const view = run => ({ runId: run.id, routineId: run.routineId, nonce: run.nonce, status: run.status,
     completed: run.completed, total: run.total, step: run.step, tab: run.tab, message: run.message,
-    ...(run.code ? { code: run.code } : {}), ...(run.recordingWarning ? { recordingWarning: true } : {}) });
+    ...(run.code ? { code: run.code } : {}), ...(run.recordingWarning ? { recordingWarning: true } : {}),
+    ...(Array.isArray(run.steps) ? { delivery: routineDeliveryOf(run.acting ? [...run.steps, { inputDelivery: 'unknown' }] : run.steps),
+      steps: run.steps.map(entry => ({ ...entry })) } : {}) });
   const publish = run => { try { onChange(view(run)); } catch {} };
   const check = run => { if (run.controller.signal.aborted) fail('cancelled'); };
   async function execute(run, routine, params) {
     let began = false, state;
     try {
       check(run);
+      // CONT7-INTEG: a tab whose hand-off still waits for the user stops the run before any read, task or takeover (each
+      // step's input also passes the gate at its final boundary: the adapter's act is the ordinary input path).
+      await adapter.admit?.(run.tab, { signal: run.controller.signal });
       state = await adapter.inspect(run.tab, { signal: run.controller.signal, refresh: true });
       if (!pageMatches(state.page, routine.steps[0].before)) fail('wrong_page');
       check(run);
@@ -136,9 +159,15 @@ export function createRoutineRunner({ store, adapter, onChange = () => {}, maxRu
           if (!stateMatches(target.targetState, step.targetState)) fail('target_changed');
         }
         check(run);
-        const outcome = await adapter.act(step.tool, actionArgs(step, target?.marker, params, run.tab), {
-          signal: run.controller.signal, run, descriptor: step.target ?? null, before: step.before,
-        });
+        let outcome;
+        run.acting = true;
+        try {
+          outcome = await adapter.act(step.tool, actionArgs(step, target?.marker, params, run.tab), {
+            signal: run.controller.signal, run, descriptor: step.target ?? null, before: step.before,
+          });
+        } catch (error) { noteStep(run, index + 1, step.tool, false, ownValue(error, 'routineStep')); throw error; }
+        finally { run.acting = false; }
+        noteStep(run, index + 1, step.tool, !!outcome?.ok, ownValue(outcome, 'step'));
         if (!outcome?.ok) fail(outcome?.code || 'action_failed');
         // Only poll read-only state after an action. Never send it a second time.
         const fingerprint = !['type_text', 'select_option'].includes(step.tool);
@@ -189,7 +218,10 @@ export function createRoutineRunner({ store, adapter, onChange = () => {}, maxRu
     if (prior) {
       if (prior.signature !== signature) fail('nonce_conflict');
       if (prior.error) fail(prior.error);
-      return prior.promise;
+      // r1 A2: the same intent asked again gets the run as it is now (its steps and delivery), not the receipt cached at start.
+      const started = await prior.promise;
+      const run = runs.get(started?.runId);
+      return run ? view(run) : started;
     }
     if (nonces.size >= maxRuns) fail('capacity_reached');
     const entry = { signature };
@@ -199,7 +231,7 @@ export function createRoutineRunner({ store, adapter, onChange = () => {}, maxRu
       if (entry.cancelled) fail('cancelled');
       if (active) fail('routine_busy');
       const run = { id: randomUUID(), nonce, routineId: id, tab, status: 'running', completed: 0, total: routine.steps.length,
-        step: 0, message: '正在核对流程起点', controller: new AbortController() };
+        step: 0, message: '正在核对流程起点', controller: new AbortController(), steps: [] };
       active = run;
       runs.set(run.id, run);
       entry.runId = run.id;
@@ -249,7 +281,8 @@ export function createRoutineRunner({ store, adapter, onChange = () => {}, maxRu
         continue;
       }
       const r = entry.receipt;
-      if (!keys(r, ['runId', 'routineId', 'nonce', 'status', 'completed', 'total', 'step', 'tab', 'code', 'recordingWarning', 'message'])
+      if (!keys(r, ['runId', 'routineId', 'nonce', 'status', 'completed', 'total', 'step', 'tab', 'code', 'recordingWarning', 'message',
+        'delivery', 'steps'])
           || typeof r.runId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(r.runId)
           || seenRuns.has(r.runId) || !token(r.routineId) || r.nonce !== entry.nonce || !TERMINAL.has(r.status)
           || !integer(r.total, 1, 50) || !integer(r.completed, 0, r.total) || !integer(r.step, r.completed, r.total)
@@ -263,8 +296,22 @@ export function createRoutineRunner({ store, adapter, onChange = () => {}, maxRu
         : [routineMessage(r.code), ...(r.code === 'page_dialog' ? dialogCarryMessages(r.message) : []),
            ...(r.status === 'cancelled' ? [routineMessage('cancelled')] : [])];
       if (!messages.includes(r.message)) invalid();
+      // ROUTINE1: step facts cross only together with their delivery, each entry exactly in its validated form, one per
+      // acted step in order (never past the step the run reached), and the delivery is the one those steps give.
+      if ('steps' in r || 'delivery' in r) {
+        if (!Array.isArray(r.steps) || r.steps.length > r.step || !ROUTINE_DELIVERY.includes(r.delivery)) invalid();
+        let last = 0;
+        for (const entry of r.steps) {
+          const valid = routineStepFacts(entry, { maxStep: r.step });
+          if (!valid || !object(entry) || Object.keys(entry).length !== Object.keys(valid).length
+              || Object.keys(valid).some(key => ownValue(entry, key) !== valid[key]) || valid.step <= last) invalid();
+          last = valid.step;
+        }
+        if (r.delivery !== routineDeliveryOf(r.steps)) invalid();
+      }
       seenRuns.add(r.runId);
-      validated.push({ nonce: entry.nonce, signature: entry.signature, receipt: { ...r } });
+      validated.push({ nonce: entry.nonce, signature: entry.signature,
+        receipt: { ...r, ...(Array.isArray(r.steps) ? { steps: r.steps.map(entry => ({ ...entry })) } : {}) } });
     }
     // Validate the entire carry before changing either map. A rejected carry
     // must abort the worker handover, never quietly discard a used nonce.

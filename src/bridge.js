@@ -114,6 +114,93 @@ export function pageContentRect({ chromePid, cgWindow }, { helper = CHROMECTL } 
   return coldNativeProbe(['axcontent', String(chromePid), '--window', String(cgWindow)], helper);
 }
 
+/** SYSDLG7: the macOS system-prompt owners `chromectl sysdialog` may name (chromectl.swift SystemDialogProbe.owners). */
+export const SYSTEM_DIALOG_OWNERS = Object.freeze(['SecurityAgent', 'coreautha', 'universalAccessAuthWarn']);
+export const SYSTEM_DIALOG_PROBE_MS = 300;
+/** SYSDLG7: is a macOS system prompt on screen (`chromectl sysdialog`: on-screen windows' owner name, layer and on-screen flag
+ * only; no title, no Chrome, no Apple Event, no AX)? Cold, never the warm pool, bounded by `timeoutMs` (the child is killed).
+ * Never throws. {systemDialog: true, owner} only for an allowlisted owner; {systemDialog: false} only for that exact reply;
+ * anything else (spawn failure, timeout, a malformed or contradictory reply, an unknown owner) is {systemDialog: 'unknown'}.
+ * `helper` / `exec`: tests only. */
+export async function systemDialogProbe({ helper = CHROMECTL, exec = execFileP, timeoutMs = SYSTEM_DIALOG_PROBE_MS } = {}) {
+  const unknown = { systemDialog: 'unknown' };
+  let timer;
+  try {
+    const child = Promise.resolve().then(() => exec(helper, ['sysdialog'], { timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 4096 }));
+    child.catch(() => {});
+    const late = new Promise(resolve => { timer = setTimeout(resolve, timeoutMs, null); });
+    const out = await Promise.race([child, late]);
+    if (!out || typeof out.stdout !== 'string') return unknown;
+    const r = JSON.parse(out.stdout.trim());
+    if (!r || typeof r !== 'object' || Array.isArray(r) || r.ok !== true) return unknown;
+    const keys = Object.keys(r).sort().join(',');
+    if (r.systemDialog === false && keys === 'ok,systemDialog') return { systemDialog: false };
+    if (r.systemDialog === true && keys === 'ok,owner,systemDialog' && SYSTEM_DIALOG_OWNERS.includes(r.owner)) return { systemDialog: true, owner: r.owner };
+    return unknown;
+  } catch { return unknown; } finally { clearTimeout(timer); }
+}
+
+export const WINDOW_PROFILES_MS = 3000;
+/** PROF9: which Chrome profile each window of Chrome `chromePid` belongs to (`chromectl windowprofiles --pid <pid>`: the profile
+ * names ending each AX window title, compared inside the helper, so no title reaches this process), with Local State's
+ * profiles from the same read. Read-only, cold (never the warm pool), bounded by `timeoutMs` (the child is killed).
+ * Never throws and never copies the helper's output into a message: {profiles: [{dir, name, user}], windows: [{cgWindow,
+ * dirs, plain}]} only for a reply of exactly that shape (every `dirs` entry one of the profiles), else null (not known).
+ * `helper` / `exec`: tests only. */
+export async function windowProfiles(chromePid, { helper = CHROMECTL, exec = execFileP, timeoutMs = WINDOW_PROFILES_MS } = {}) {
+  if (!Number.isSafeInteger(chromePid) || chromePid <= 0 || chromePid > 2147483647) return null;
+  let timer;
+  try {
+    const child = Promise.resolve().then(() => exec(helper, ['windowprofiles', '--pid', String(chromePid)], { timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 256 * 1024 }));
+    child.catch(() => {});
+    const late = new Promise(resolve => { timer = setTimeout(resolve, timeoutMs, null); });
+    const out = await Promise.race([child, late]);
+    if (!out || typeof out.stdout !== 'string') return null;
+    const r = JSON.parse(out.stdout.trim());
+    const str = (v, max) => typeof v === 'string' && v.length <= max;
+    if (!r || typeof r !== 'object' || Array.isArray(r) || r.ok !== true || Object.keys(r).sort().join(',') !== 'ok,profiles,windows' ||
+        !Array.isArray(r.profiles) || r.profiles.length > 256 || !Array.isArray(r.windows) || r.windows.length > 64) return null;
+    const profiles = [], dirs = new Set();
+    for (const p of r.profiles) {
+      if (!p || typeof p !== 'object' || Object.keys(p).sort().join(',') !== 'dir,name,user' || !str(p.dir, 255) || !p.dir ||
+          !str(p.name, 1000) || !str(p.user, 1000) || dirs.has(p.dir)) return null;
+      dirs.add(p.dir); profiles.push({ dir: p.dir, name: p.name, user: p.user });
+    }
+    const windows = [];
+    for (const w of r.windows) {
+      if (!w || typeof w !== 'object' || Object.keys(w).sort().join(',') !== 'cgWindow,dirs,plain' || !Number.isSafeInteger(w.cgWindow) ||
+          w.cgWindow <= 0 || typeof w.plain !== 'boolean' || !Array.isArray(w.dirs) || w.dirs.some(d => !dirs.has(d)) ||
+          new Set(w.dirs).size !== w.dirs.length) return null;
+      windows.push({ cgWindow: w.cgWindow, dirs: [...w.dirs], plain: w.plain });
+    }
+    return { profiles, windows };
+  } catch { return null; } finally { clearTimeout(timer); }
+}
+
+/** SYSDLG7 r2 (A2): `probe` (a native dialog probe) that also calls `onAnswered` whenever it answered (known: its AX scan of
+ * Chrome's windows completed). The answer itself is passed through unchanged; a failing callback changes nothing. Kept here,
+ * not in index.js, so that index.js's call frames stay as they were (tests attribute each probe to its index.js caller). */
+export function observeDialogAnswers(probe, onAnswered) {
+  return typeof probe !== 'function' ? probe : async function (...args) {
+    const result = await probe.apply(this, args);
+    try { if (result?.known === true) onAnswered(result); } catch { /* evidence only */ }
+    return result;
+  };
+}
+
+/** FASTREAD1: index.js's B.chromeInfo / evalInPage / listTabs hand each reply (`onReply(result, args)`) and each error
+ * (`onError(error, args)`, then rethrown) to READ_IDENT's bookkeeping: evidence only, never the outcome. Here, not in
+ * index.js, so the stack still names index.js's caller first (test/page.test.mjs counts callers so). */
+export function observeReplies(fn, onReply, onError = null) {
+  return typeof fn !== 'function' ? fn : async function (...args) {
+    let result;
+    try { result = await fn.apply(this, args); }
+    catch (error) { try { onError?.(error, args); } catch { /* evidence only */ } throw error; }
+    try { onReply(result, args); } catch { /* evidence only */ }
+    return result;
+  };
+}
+
 const PROBE_LIMITS = new Set(['reads', 'visited', 'depth', 'deadline']);
 const PROBE_COUNTS = ['reads', 'maxReads', 'visited', 'maxVisited', 'elapsedMs'];
 /** The limit a native AX probe stopped on and its counts (chromectl NativeInputProbe.stopped), or null.
@@ -275,7 +362,7 @@ function reapIdleWarm() {
   // Only idle children this worker spawned; a taken (in-flight) child is no longer in warmPool.
   for (const c of warmPool.splice(0)) if (!c.dead) c.child.kill('SIGTERM');
 }
-async function runWarm(w, argv) {
+async function runWarm(w, argv, ms = WARM_CALL_MS) {
   warmIdle.busy++;
   try {
     w.child.stdin.end(JSON.stringify(argv.map(String)) + '\n');
@@ -283,7 +370,7 @@ async function runWarm(w, argv) {
     // inferred from SIGKILL or empty output; a timed-out child's partial stdout is discarded, and
     // the caller does not wait another full interval by retrying the same call cold.
     let timerFired = false;
-    const timer = setTimeout(() => { if (!w.dead) { timerFired = true; w.child.kill('SIGKILL'); } }, WARM_CALL_MS);
+    const timer = setTimeout(() => { if (!w.dead) { timerFired = true; w.child.kill('SIGKILL'); } }, ms);
     await w.done;
     clearTimeout(timer);
     if (timerFired) return { stdout: '', stderr: w.err, timerFired: true };
@@ -338,16 +425,27 @@ function beforeReadRetry() {
   try { readRetryGate(); } catch (e) { throw Object.assign(e, { readRetryRefused: true }); }
 }
 
-async function runDriver(args, tab = null, { cold = false, retryEmptyOutput = true } = {}) {
+/**
+ * FASTREAD1: `deadlineMs` (read_page's plain read eval only: index.js READ_EVAL_MS / READ_PROBE_MS) shortens this call's own
+ * wait, warm and cold; every other caller keeps 25 s. A call this parent timer ended (warm: timerFired; cold: execFile's own
+ * timeout killed the child, `killed` and not a maxBuffer overflow, and nothing printed) is `chromeNoAnswer`: Chrome did not
+ * answer the Apple Event in time (a page menu, a system dialog or a password field can hold every one).
+ */
+async function runDriver(args, tab = null, { cold = false, retryEmptyOutput = true, deadlineMs = 25000 } = {}) {
   const argv = tab != null ? [...args, '--tab', String(tab)] : args;
-  let stdout, coldAttempt = false;
+  const ms = Number.isSafeInteger(deadlineMs) && deadlineMs > 0 && deadlineMs < 25000 ? deadlineMs : 25000;
+  let stdout, coldAttempt = false, noAnswer = false;
   try {
     const w = !cold && WARM_ON ? takeWarm(argv) : null;
     const runCold = () => {
       coldAttempt = true;
-      return execFileP(CHROMECTL, argv.map(String), { timeout: 25000, maxBuffer: 32 * 1024 * 1024 });
+      return execFileP(CHROMECTL, argv.map(String), { timeout: ms, maxBuffer: 32 * 1024 * 1024 }).catch(e => {
+        if (e?.killed === true && e.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' && !String(e.stdout || '').trim()) noAnswer = true;
+        throw e;
+      });
     };
-    let r = w ? await runWarm(w, argv) : await runCold();
+    let r = w ? await runWarm(w, argv, ms) : await runCold();
+    if (r.timerFired === true) noAnswer = true;
     // A pre-warmed child whose Chrome binding went stale refused before running anything
     // (not_sent): this same call runs cold, once, eval included.
     if (w && r.stale === true) { beforeReadRetry(); r = await runCold(); }
@@ -367,7 +465,7 @@ async function runDriver(args, tab = null, { cold = false, retryEmptyOutput = tr
     stdout = e.stdout || '';
     if (!stdout.trim()) {
       throw Object.assign(new BridgeError('chromectl_failed', `❌ 调用 Chrome 失败：${String(e.stderr || e.message).trim().slice(0, 500)}`),
-        driverFailureFacts(args[0], e, coldAttempt));
+        driverFailureFacts(args[0], e, coldAttempt), noAnswer ? { chromeNoAnswer: true, deadlineMs: ms } : {});
     }
   }
   let parsed;
@@ -389,6 +487,44 @@ async function runDriver(args, tab = null, { cold = false, retryEmptyOutput = tr
       error.axRetries = parsed.axRetries;
       if (Number.isInteger(parsed.axError) && parsed.axError >= -25212 && parsed.axError <= -25200) error.axError = parsed.axError;
     }
+    // DIALOGDIAG1: why native_dialog_final stopped; dialog_ambiguous's kind (candidates at inspect, a rect kind at binding) and,
+    // at binding, its counts; the candidate window's closed subrole, size bucket and clamped role counts (TOOLTIP2: its role
+    // word and, for an AXUnknown one, the passive rule's first failed condition). This reply's own data
+    // only, each value checked here (never a title, text, label, id or coordinate: anything else is dropped).
+    const diagValue = key => Object.getOwnPropertyDescriptor(parsed, key)?.value;
+    const diagBounded = (key, pattern, max) => {
+      const value = diagValue(key), m = typeof value === 'string' ? pattern.exec(value) : null;
+      return m !== null && m.slice(1).every((n, i) => Number(n) <= max[i]);
+    };
+    const finalStop = parsed.error === 'dialog_probe_unknown' && parsed.stage === 'dialog_inspect' && parsed.dialogProbePoint === 'native_dialog_final';
+    const ambiguousAt = parsed.error === 'dialog_ambiguous' ? parsed.stage : null;
+    if (finalStop && ['deadline', 'no_buttons', 'no_title'].includes(diagValue('dialogFinalReason'))) error.dialogFinalReason = diagValue('dialogFinalReason');
+    if ((ambiguousAt === 'dialog_inspect' && diagValue('dialogAmbiguity') === 'candidates') || (ambiguousAt === 'dialog_binding' &&
+      ['rect_no_chrome_row', 'rect_many_chrome_rows', 'rect_shared_by_windows'].includes(diagValue('dialogAmbiguity')))) error.dialogAmbiguity = diagValue('dialogAmbiguity');
+    if (ambiguousAt === 'dialog_binding' && diagBounded('dialogCounts', /^c(\d{1,2})s(\d{1,2})r(\d{1,2})$/, [64, 64, 64])) error.dialogCounts = diagValue('dialogCounts');
+    if (finalStop || ambiguousAt === 'dialog_binding') {
+      if (['AXDialog', 'AXSystemDialog', 'AXFloatingWindow', 'AXSystemFloatingWindow', 'AXUnknown', 'none', 'other']
+        .includes(diagValue('dialogCandSubrole'))) error.dialogCandSubrole = diagValue('dialogCandSubrole');
+      if (['tiny', 'small', 'medium', 'large', 'unknown'].includes(diagValue('dialogCandSize'))) error.dialogCandSize = diagValue('dialogCandSize');
+      if (diagBounded('dialogCandRoles', /^b(\d{1,2})t(\d{1,2})f(\d{1,2})e(\d{1,3})$/, [99, 99, 99, 600])) error.dialogCandRoles = diagValue('dialogCandRoles');
+      // TOOLTIP2: the candidate's AXRole word, and why an AXUnknown candidate was not passive (only beside that subrole).
+      if (['AXWindow', 'AXHelpTag', 'other'].includes(diagValue('dialogCandRole'))) error.dialogCandRole = diagValue('dialogCandRole');
+      if (error.dialogCandSubrole === 'AXUnknown' && ['role', 'modal', 'focused', 'main', 'size', 'answer_role', 'walk_read', 'walk_limit',
+        'deadline'].includes(diagValue('dialogPassiveFail'))) error.dialogPassiveFail = diagValue('dialogPassiveFail');
+    }
+    // FIELDFIX1: which read stopped a native_attribute_read / native_children_read scan (attribute, AXError word, walk depth)
+    // and why the unreadable-strip rule did not pass that window. Closed words and a 0–12 depth only (dialogReadFactsOf).
+    // Written out here (tests load this function alone); the same sets as dialogReadFactsOf.
+    if (parsed.error === 'dialog_probe_unknown' && parsed.stage === 'dialog_inspect' &&
+        ['native_attribute_read', 'native_children_read'].includes(parsed.dialogProbePoint)) {
+      if (['windows', 'subrole', 'role', 'title', 'description', 'value', 'children', 'other'].includes(diagValue('dialogReadAt'))) error.dialogReadAt = diagValue('dialogReadAt');
+      if (['no_value', 'unsupported', 'failure', 'illegal_argument', 'not_implemented', 'api_disabled', 'nil_value', 'not_list', 'other']
+        .includes(diagValue('dialogReadStatus'))) error.dialogReadStatus = diagValue('dialogReadStatus');
+      const depth = diagValue('dialogReadDepth');
+      if (Number.isInteger(depth) && depth >= 0 && depth <= 12) error.dialogReadDepth = depth;
+      if (['sheet', 'subrole', 'role', 'modal', 'focused', 'main', 'answer_role', 'deadline', 'rule', 'height', 'point']
+        .includes(diagValue('dialogQuietFail'))) error.dialogQuietFail = diagValue('dialogQuietFail');
+    }
     const nativeReadPoint = Object.getOwnPropertyDescriptor(parsed, 'nativeReadPoint')?.value;
     const nativeReadReason = Object.getOwnPropertyDescriptor(parsed, 'nativeReadReason')?.value;
     const nativeReadGetter = ['windows', 'window_ids', 'window', 'bounds', 'minimized', 'index',
@@ -399,6 +535,14 @@ async function runDriver(args, tab = null, { cold = false, retryEmptyOutput = tr
       (parsed.error === 'native_read_timeout' && nativeReadGetter && nativeReadReason === 'before_deadline') ||
       (parsed.error === 'native_read_unknown' && ((nativeReadGetter && ['nil_or_type', 'after_deadline', 'objc_exception'].includes(nativeReadReason)) ||
         (nativeReadShape && nativeReadReason === 'shape') || (nativeReadPoint === 'runner' && nativeReadReason === 'runner_other'))))) {
+      error.nativeReadPoint = nativeReadPoint; error.nativeReadReason = nativeReadReason;
+    }
+    // DIAG1: chromectl's dialog catch-all (cli_inspect_catch) merges the closed read pair of the native read that failed
+    // (CRASH1 r2); the read failure's own code is not in that reply, so any closed reason of the point's kind is kept.
+    if (Object.hasOwn(parsed, 'error') && parsed.error === 'dialog_probe_unknown' && parsed.stage === 'dialog_inspect' &&
+        parsed.dialogProbePoint === 'cli_inspect_catch' && (
+      (nativeReadGetter && ['before_deadline', 'nil_or_type', 'after_deadline', 'objc_exception'].includes(nativeReadReason)) ||
+      (nativeReadShape && nativeReadReason === 'shape') || (nativeReadPoint === 'runner' && nativeReadReason === 'runner_other'))) {
       error.nativeReadPoint = nativeReadPoint; error.nativeReadReason = nativeReadReason;
     }
     // CRASH1: a caught Objective-C exception's name, an identifier only (never its reason text).
@@ -420,10 +564,10 @@ async function runDriver(args, tab = null, { cold = false, retryEmptyOutput = tr
   return parsed;
 }
 
-/** Target tab (default: active tab of the front window) + its window bounds. */
-export async function chromeInfo(tab = null) {
+/** Target tab (default: active tab of the front window) + its window bounds. cold: the sweep's read (no warm pool). */
+export async function chromeInfo(tab = null, { cold = false } = {}) {
   try {
-    return await runDriver(['info'], tab);
+    return await runDriver(['info'], tab, { cold: cold === true });
   } catch (error) {
     // Only this read-only metadata lookup may refresh a failed descriptor.
     // A fresh process gets one attempt; commands that change the page never use this path.
@@ -600,14 +744,16 @@ export function __resetFocusBreakerForTests() { Object.assign(FOCUS_BREAKER, { o
  * Run JS in a tab (default: active tab of the front window) and return the
  * parsed JSON + that tab's window bounds. Works in hidden tabs too.
  */
-export async function evalInPage(source, tab = null, { lean = false, exactTarget = null } = {}) {
+export async function evalInPage(source, tab = null, { lean = false, exactTarget = null, deadlineMs = undefined } = {}) {
   if (exactTarget) { dialogTarget(exactTarget); if (tab !== exactTarget.tabId || lean) throw new BridgeError('page_auto_target_invalid', '自动验证需要原精确目标。'); }
   const tmp = path.join(os.tmpdir(), `chrome-bridge-${crypto.randomBytes(6).toString('hex')}.js`);
   await writeFile(tmp, source, 'utf8');
   try {
     const args = lean && tab != null ? ['eval', tmp, '--lean'] : ['eval', tmp, ...(exactTarget ? ['--pid', String(exactTarget.chromePid)] : [])];
     let res;
-    try { res = await runDriver(args, tab, { cold: !!exactTarget, retryEmptyOutput: false }); }
+    // FASTREAD1: `deadlineMs` reaches both attempts (runDriver keeps 25 s when it is absent).
+    const wait = deadlineMs !== undefined ? { deadlineMs } : {};
+    try { res = await runDriver(args, tab, { cold: !!exactTarget, retryEmptyOutput: false, ...wait }); }
     catch (error) {
       // chromectl resolves the explicit tab before executeJavascript in both
       // eval modes. This native stage exits before the script can run; result,
@@ -616,7 +762,7 @@ export async function evalInPage(source, tab = null, { lean = false, exactTarget
           error.osStatus !== -1701 || error.stage !== 'find_tab_windows') throw error;
       beforeReadRetry();
       await new Promise(resolve => setTimeout(resolve, 250));
-      res = await runDriver(args, tab, { cold: true, retryEmptyOutput: false });
+      res = await runDriver(args, tab, { cold: true, retryEmptyOutput: false, ...wait });
     }
     if (exactTarget && ['chromePid', 'windowId', 'tabId'].some(k => res[k] !== exactTarget[k])) throw new BridgeError('page_auto_target_changed', '自动验证的目标已变化。');
     let payload;
@@ -734,9 +880,14 @@ export async function ensureScreenAwake({ waitMs = 4000, probes = {} } = {}) {
     return d;
   };
   const wake = probes.wake || (() => new Promise((resolve, reject) => {
-    const child = spawn('/usr/bin/caffeinate', ['-u', '-t', '2'], { stdio: 'ignore', detached: true });
+    const child = (probes.spawn || spawn)('/usr/bin/caffeinate', ['-u', '-t', '2'], { stdio: 'ignore', detached: true });
     child.once('error', () => reject(new BridgeError('screen_wake_failed', '❌ 无法唤醒显示器，这次没有操作。请稍后重试。')));
-    child.once('spawn', () => { child.unref(); resolve(); });
+    child.once('spawn', () => {
+      child.unref();
+      WAKE_CHILD = child;   // SCREEN1: endScreenWake may end its user-activity assertion early
+      child.once('exit', () => { if (WAKE_CHILD === child) WAKE_CHILD = null; });
+      resolve();
+    });
   }));
   const asleep = (d) => d.displaysAsleep || !d.displays.length;
   let d = await read();
@@ -754,10 +905,20 @@ export async function ensureScreenAwake({ waitMs = 4000, probes = {} } = {}) {
   return { woke: wasAsleep && !asleep(d), displays: asleep(d) ? 0 : d.displays.length, locked: d.locked };
 }
 
-/** While a long job runs: keep the displays on and the screen from locking (caffeinate -di). */
-export function keepAwake() {
+/** SCREEN1: this process's last wake (`caffeinate -u -t 2`), while it may still run. */
+let WAKE_CHILD = null;
+/** SCREEN1 (display-off mode): end this process's own wake assertion before the displays are put back to sleep. */
+export function endScreenWake() {
+  const c = WAKE_CHILD;
+  WAKE_CHILD = null;
+  if (c && c.exitCode == null && c.signalCode == null) { try { c.kill(); } catch {} }
+}
+
+/** While a long job runs: keep the displays on and the screen from locking (caffeinate -di). `systemOnly` (SCREEN1,
+ * display-off mode): the system only (-i), so the displays may stay asleep while the job keeps running. */
+export function keepAwake({ systemOnly = false, spawnFn = spawn } = {}) {
   try {
-    const c = spawn('/usr/bin/caffeinate', ['-d', '-i', '-w', String(process.pid)], { stdio: 'ignore', detached: true });
+    const c = spawnFn('/usr/bin/caffeinate', [...(systemOnly ? [] : ['-d']), '-i', '-w', String(process.pid)], { stdio: 'ignore', detached: true });
     c.unref();
     return () => { try { c.kill(); } catch {} };
   } catch { return () => {}; }
@@ -786,8 +947,29 @@ export async function pageDialog(target = null) {
         valid = !bound || Object.keys(bound).every(k => identity[k] === bound[k]);
       } catch { valid = false; }
     }
+    // BLOCKER1 stage 2: "no page dialog, only Chrome's own windows": 1–8 closed words, or the reply is unknown (never "closed").
+    const windows = valid && !result.open && Object.hasOwn(result, 'chromeWindows') ? chromeWindowsOf(result.chromeWindows) : undefined;
+    if (windows === null) valid = false;
     if (!valid) throw Object.assign(new BridgeError('dialog_probe_unknown', '❌ 原生对话框身份不完整，请手动检查。'),
       { stage: 'dialog_inspect', inputDelivery: 'not_sent', dialogProbePoint: 'bridge_reply_invalid' });
+    if (windows) result.chromeWindows = windows;
+    else delete result.chromeWindows;
+    // FIELDFIX1: a window the scan let by as an unreadable strip, closed facts only, and only beside "no page dialog" (the sets
+    // of dialogReadFactsOf, written out: tests load this function alone).
+    const quiet = {};
+    if (!result.open && ['subrole', 'walk'].includes(Object.getOwnPropertyDescriptor(result, 'dialogQuiet')?.value)) {
+      const own = key => Object.getOwnPropertyDescriptor(result, key)?.value;
+      quiet.dialogQuiet = own('dialogQuiet');
+      if (['windows', 'subrole', 'role', 'title', 'description', 'value', 'children', 'other'].includes(own('dialogReadAt'))) quiet.dialogReadAt = own('dialogReadAt');
+      if (['no_value', 'unsupported', 'failure', 'illegal_argument', 'not_implemented', 'api_disabled', 'nil_value', 'not_list', 'other']
+        .includes(own('dialogReadStatus'))) quiet.dialogReadStatus = own('dialogReadStatus');
+      if (Number.isInteger(own('dialogReadDepth')) && own('dialogReadDepth') >= 0 && own('dialogReadDepth') <= 12) quiet.dialogReadDepth = own('dialogReadDepth');
+    }
+    for (const key of ['dialogQuiet', 'dialogReadAt', 'dialogReadStatus', 'dialogReadDepth', 'dialogQuietFail']) delete result[key];
+    Object.assign(result, quiet);
+    // BLOCKER1: what a bound dialog is, one of the words the native check names for it (chromectl dialog, Owner.inspect);
+    // anything else is dropped (unknown).
+    if (!result.open || !['page_js_dialog', 'chrome_bubble', 'chrome_web_popup'].includes(result.blocker)) delete result.blocker;
     return result;
   } catch (error) {
     if (['chromectl_failed', 'bad_driver_output'].includes(error.code)) {
@@ -798,6 +980,44 @@ export async function pageDialog(target = null) {
     error.stage ??= 'dialog_inspect'; error.inputDelivery ??= 'not_sent';
     throw error;
   }
+}
+/** FIELDFIX1: the closed read facts of a native dialog reply (native-chrome.swift DialogFailure.ReadAt / ReadStatus /
+ * QuietFail / QuietCase), own data values only: `dialogReadAt`, `dialogReadStatus`, `dialogReadDepth` (0–12), with `quietFail`
+ * `dialogQuietFail` (a refusal), with `quiet` `dialogQuiet` (a pass: no read fact without it). Anything else is dropped. */
+export const DIALOG_READ_AT = ['windows', 'subrole', 'role', 'title', 'description', 'value', 'children', 'other'];
+export const DIALOG_READ_STATUS = ['no_value', 'unsupported', 'failure', 'illegal_argument', 'not_implemented', 'api_disabled',
+  'nil_value', 'not_list', 'other'];
+export const DIALOG_QUIET_FAILS = ['sheet', 'subrole', 'role', 'modal', 'focused', 'main', 'answer_role', 'deadline', 'rule', 'height', 'point'];
+export const DIALOG_QUIET = ['subrole', 'walk'];
+export function dialogReadFactsOf(reply, { quietFail = false, quiet = false } = {}) {
+  const out = {};
+  try {
+    const own = key => { const d = Object.getOwnPropertyDescriptor(reply, key); return d && Object.hasOwn(d, 'value') ? d.value : undefined; };
+    if (quiet) { if (!DIALOG_QUIET.includes(own('dialogQuiet'))) return out; out.dialogQuiet = own('dialogQuiet'); }
+    if (DIALOG_READ_AT.includes(own('dialogReadAt'))) out.dialogReadAt = own('dialogReadAt');
+    if (DIALOG_READ_STATUS.includes(own('dialogReadStatus'))) out.dialogReadStatus = own('dialogReadStatus');
+    const depth = own('dialogReadDepth');
+    if (Number.isInteger(depth) && depth >= 0 && depth <= 12) out.dialogReadDepth = depth;
+    if (quietFail && DIALOG_QUIET_FAILS.includes(own('dialogQuietFail'))) out.dialogQuietFail = own('dialogQuietFail');
+  } catch { return {}; }
+  return out;
+}
+/** BLOCKER1 stage 2: the native check's `chromeWindows` (Chrome's own windows, nothing to answer), as fresh `{ blocker }`
+ * entries; null when it is not an array of 1–8 objects whose only key is a word of CHROME_OWN. Own data only. */
+const CHROME_OWN = ['chrome_web_popup', 'chrome_transient', 'chrome_bubble'];
+export function chromeWindowsOf(value) {
+  try {
+    if (!Array.isArray(value) || value.length < 1 || value.length > 8) return null;
+    const out = [];
+    for (let i = 0; i < value.length; i++) {
+      const w = Object.getOwnPropertyDescriptor(value, String(i))?.value;
+      if (!w || typeof w !== 'object' || Array.isArray(w) || Object.keys(w).join() !== 'blocker') return null;
+      const b = Object.getOwnPropertyDescriptor(w, 'blocker');
+      if (!b || !Object.hasOwn(b, 'value') || !CHROME_OWN.includes(b.value)) return null;
+      out.push({ blocker: b.value });
+    }
+    return out;
+  } catch { return null; }
 }
 /** Cold passive reads have their own cancellable child lifetime; no warm pool or retry. */
 // Native cap allows Probe's 4s budget plus startup; completion is still not guaranteed.
@@ -1251,12 +1471,83 @@ export async function closeTab(tabId, { target = null, native } = {}) {
   return nativeWrite(native, { kind: 'closeTab', tabId });
 }
 
+/**
+ * SWEEP1: one automatic close of an idle agent tab (src/tabs.js sweepTabs, under its non-waiting input-lock
+ * reservation). The Session is monitored, begun and never a takeover: `begin` carries no `takeover` and no `veil`, so
+ * the helper only listens (listen-only taps): no hold, no veil, no activation, no restoration, no input event. The
+ * close is the guarded native one, a Chrome-PID-addressed Apple Event naming the window and tab ids; nothing here
+ * answers a dialog. User input after `begin` revokes the Session's epoch and the helper refuses the close (not_sent).
+ * Every refusal before the close request is not_sent; after it, the helper's receipt decides, else unknown: never
+ * retried. Only a complete `closed` receipt resolves; everything else throws.
+ * @param target  { tabId, windowId, chromePid } the sweep selected
+ * @param hooks   from tabs.js: identity(info) checks the read-only native metadata; afterMonitor() re-reads Chrome while
+ *                the monitor runs; final() is the synchronous last check (no await between it and the close request)
+ */
+export async function sweepCloseTab(target, hooks, { openSession = openInputSession, info = chromeInfo, timeoutMs = 8000 } = {}) {
+  const notSent = code => Object.assign(new BridgeError(code, '自动关闭前的检查未通过，没有发送关闭。'),
+    { inputDelivery: 'not_sent', stage: 'sweep_close' });
+  const id = v => Number.isSafeInteger(v) && v > 0;
+  const t = await info(target.tabId, { cold: true }).catch(() => null);
+  if (!t || !['tabId', 'windowId', 'chromePid', 'cgWindow'].every(k => id(t[k])) || t.tabId !== target.tabId ||
+      t.windowId !== target.windowId || t.chromePid !== target.chromePid || !t.bounds ||
+      !['left', 'top', 'width', 'height'].every(k => Number.isFinite(t.bounds[k])) || t.bounds.width <= 0 || t.bounds.height <= 0) {
+    throw notSent('native_target_unknown');
+  }
+  hooks.identity(t);
+  const session = openSession({ timeoutMs });
+  let requested = false;
+  try {
+    const b = await session.request({ op: 'begin', chromePid: t.chromePid, window: t.cgWindow,
+      windowBounds: { x: t.bounds.left, y: t.bounds.top, w: t.bounds.width, h: t.bounds.height } }, { raw: true });
+    const epoch = b?.epoch;
+    if (b?.ok !== true || b.takeover !== false || b.inputMonitor !== true || !id(epoch) || b.interrupted) {
+      throw notSent(b?.interrupted ? 'user_input' : 'session_not_monitored');
+    }
+    await hooks.afterMonitor();
+    const bound = await session.request({ op: 'bindNativeTarget', schema: 1, epoch,
+      target: { chromePid: t.chromePid, windowId: t.windowId, tabId: t.tabId, cgWindow: t.cgWindow } }, { raw: true });
+    if (bound?.ok !== true || bound.epoch !== epoch || bound.interrupted) {
+      throw notSent(bound?.interrupted ? 'user_input' : /^[a-z_]{1,64}$/.test(bound?.error ?? '') ? bound.error : 'native_target_changed');
+    }
+    const st = await session.request({ op: 'status' }, { raw: true });
+    if (st?.ok !== true || st.epoch !== epoch || st.interrupted || session.interrupted || st.takeover != null || st.nativePaused) {
+      throw notSent(st?.interrupted || session.interrupted ? 'user_input' : 'session_unhealthy');
+    }
+    hooks.final();
+    requested = true;
+    const operationId = 'sweep-close-1';
+    const reply = await session.request({ op: 'nativeChrome', schema: 1, operationId, epoch, policy: 'normal',
+      intent: { kind: 'closeTab', tabId: t.tabId } }, { raw: true });
+    // The helper attaches this operation's transaction ledger (operationId, stages) to every reply of a close that
+    // entered it; a refusal with no transaction (Stop, a revoked epoch, a pause: refused before it began) says not_sent
+    // with neither. Anything else is unknown.
+    const delivery = reply?.epoch === epoch && reply.operationId === operationId && Array.isArray(reply.stages) &&
+      ['sent', 'not_sent', 'unknown'].includes(reply.inputDelivery) ? reply.inputDelivery
+      : reply?.ok === false && reply.inputDelivery === 'not_sent' && reply.operationId == null &&
+        (reply.stages == null || (Array.isArray(reply.stages) && reply.stages.length === 0)) ? 'not_sent' : 'unknown';
+    if (delivery === 'sent' && reply.ok === true && reply.closed === true && reply.leavePrompt === false &&
+        reply.stage === 'close_postcheck') return { ok: true, closed: true, inputDelivery: 'sent' };
+    const code = /^[a-z_]{1,64}$/.test(reply?.error ?? '') ? reply.error : 'native_delivery_unknown';
+    const e = new BridgeError(code, '自动关闭没有得到完整的关闭回执；不会重试。');
+    e.inputDelivery = delivery;
+    if (reply?.promptPending === true || code === 'close_prompt_pending') e.promptPending = true;
+    throw e;
+  } catch (e) {
+    // Before the close request nothing was sent, whatever failed; after it, never not_sent without the helper saying so.
+    if (!requested || e.notWritten === true) e.inputDelivery = 'not_sent';
+    else if (!['sent', 'not_sent', 'unknown'].includes(e.inputDelivery)) e.inputDelivery = 'unknown';
+    if (e.inputDelivery !== 'not_sent') e.noRetry = true;
+    throw e;
+  } finally { await session.close().catch(() => {}); }
+}
+
 /* ------------------------------------------------------ input session */
 
-/** Thrown when the user touched mouse or keyboard while we held the input. */
+/** Thrown when the user touched mouse or keyboard during an action: monitored mode only (CHROME_BRIDGE_TAKEOVER=0; a takeover
+ * swallows the user's input instead, TAKE8). */
 export class UserInterrupted extends BridgeError {
   constructor(interrupted, reply = null) {
-    super('user_interrupted', '⏸ 你开始操作了，已停止。');
+    super('user_interrupted', '⏸ 监视模式下检测到你的键盘鼠标输入，已停止。');
     this.interrupted = interrupted;
     this.reply = reply;
   }
@@ -1301,11 +1592,14 @@ function sessionErrorBase(r) {
   if (r && r.error === 'secure_input') {
     const e = new BridgeError('secure_input', secureInputMessage(r.message, false));
     e.reply = r;
+    // BLOCKER1: the helper names the lock screen's password field as this holder (helper.swift secureInputHolder).
+    e.blocker = r.message === '锁屏界面' ? 'screen_locked' : 'secure_input';
     return e;
   }
   if (r && r.takeover && r.takeover.abortedBy === 'secure_input') {
     const e = new BridgeError('secure_input', secureInputMessage(null, true));
     e.reply = r;
+    e.blocker = 'secure_input';
     return e;
   }
   if (r && (r.error === 'aborted' || (r.takeover && r.takeover.aborted))) {

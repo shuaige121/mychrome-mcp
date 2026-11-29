@@ -178,7 +178,8 @@ test('busy-model collection accepts a later snapshot for the same fresh event wi
 test('invalid required public payloads, wrong ids and incomplete or mismatched ACKs fail actual exported schemas/bindings', () => {
   const plan = procedure(), auto = plan.cases.find(c => c.id === 'auto');
   for (const mutate of [
-    s => { delete s.find(x => x.id === 'fresh_document').calls[0].args.why; },
+    // TIER1: open_tab's why is optional now (was: deleting it failed the schema); the required url takes its place.
+    s => { delete s.find(x => x.id === 'fresh_document').calls[0].args.url; },
     s => { s.find(x => x.id === 'fresh_document').calls[0].args.why = 'fixture'; },
     s => { s.find(x => x.id === 'fresh_task').calls[0].args.task = ''; },
     s => { s.find(x => x.id === 'read_arm_marker').calls[1].args.tab = 72; },

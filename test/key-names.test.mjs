@@ -105,14 +105,15 @@ function fnSrc(name) {
   const s = index.search(new RegExp(`async function ${name}\\(`));
   return index.slice(s, index.indexOf('\n}', s) + 2);
 }
-async function hands(held, keyIdle, maxWaitMs = 60_000) {
+async function hands(held, keyIdle) {
   let now = 1_000_000;
-  const c = vm.createContext({ Date: { now: () => now }, Number, Math, BridgeError, OWN_INPUT_END: 0, STUCK_KEY_S: 30,
-    NO_REPEAT: noRepeat, userIdleS: () => 1.5, USER_IDLE_MAX_WAIT_MS: maxWaitMs,
-    cancelledError: () => new BridgeError('cancelled', 'cancelled'),
-    B: { cgevent: async () => ({ keyIdle, held }) }, sleep: async ms => { now += ms; } });
+  const reads = { n: 0 };
+  const c = vm.createContext({ Date: { now: () => now }, Number, Math, BridgeError, OWN_INPUT_END: 0, STUCK_KEY_S: 30, INPUT_SEEN_S: 1.5,
+    NO_REPEAT: noRepeat, cancelledError: () => new BridgeError('cancelled', 'cancelled'),
+    B: { cgevent: async () => { reads.n++; return { keyIdle, held }; } }, sleep: async ms => { now += ms; } });
   vm.runInContext(fnSrc('waitForHandsOff'), c);
-  return c.waitForHandsOff().then(() => null, e => e);
+  const e = await c.waitForHandsOff().then(() => null, e => e);
+  return e ? Object.assign(e, { reads: reads.n, waitedMs: now - 1_000_000 }) : { code: null, reads: reads.n, waitedMs: now - 1_000_000 };
 }
 await check('input_stuck on keycode 0 names the key to press and release', async () => {
   const e = await hands(['A'], 31);
@@ -124,15 +125,14 @@ await check('input_stuck names every stuck key', async () => {
   assert.match(e.message, /再松开（「A、1」）/);
 });
 
-console.log('kept behaviour: user_busy');
-await check('user_busy names a key only when one is held', async () => {
-  const held = await hands(['左 ⇧'], 0.1, 500);
-  assert.equal(held.code, 'user_busy');
-  assert.match(held.message, /「左 ⇧」一直按着/);
-  const none = await hands([], 0.1, 500);
-  assert.equal(none.code, 'user_busy');
-  assert.doesNotMatch(none.message, /「/);
-  assert.match(none.message, /你一直在打字或点击/);
+console.log('TAKE8 (was: kept behaviour user_busy): no hands-off wait, never user_busy');
+await check('a held modifier or continuous typing: one reading, no wait, no refusal here (the hold decides; user_busy is gone)', async () => {
+  for (const [held, keyIdle] of [[['左 ⇧'], 0.1], [[], 0.1], [['鼠标左键'], 0]]) {
+    const r = await hands(held, keyIdle);
+    assert.equal(r.code, null, `${held}: ${r.message}`);
+    assert.equal(r.reads, 1, `${held}: ${r.reads} readings`);
+    assert.equal(r.waitedMs, 0, `${held}: waited ${r.waitedMs} ms`);
+  }
 });
 
 if (failures.length) { console.log(`\n${failures.length} FAILED`); process.exit(1); }

@@ -24,6 +24,174 @@ struct DialogFailure: Error {
     // Whole-scan rescans after transient AX statuses, and the last such status (an AXError code).
     var axRetries: Int? = nil
     var axError: Int? = nil
+    // DIALOGDIAG1: which of native_dialog_final's three checks stopped the probe; which kind of dialog_ambiguous (inspect: more
+    // than one candidate window; binding: a standard window's rect matches no Chrome row, several, or another standard window's).
+    enum FinalReason: String { case deadline, no_buttons, no_title }
+    enum Ambiguity: String { case candidates, rect_no_chrome_row, rect_many_chrome_rows, rect_shared_by_windows }
+    /// DIALOGDIAG1: what the check saw of its one candidate window, in memory only. `json` emits a closed subrole word, a size
+    /// bucket and clamped role counts from it; never the subrole text, a title, text, label, window id or coordinate.
+    struct Candidate {
+        enum Subrole: String {
+            case dialog = "AXDialog", systemDialog = "AXSystemDialog", floating = "AXFloatingWindow"
+            case systemFloating = "AXSystemFloatingWindow", unknown = "AXUnknown", absent = "none", other
+        }
+        enum Size: String { case tiny, small, medium, large, unknown }
+        var subrole: Subrole? = nil         // nil: not read
+        var size = Size.unknown
+        var buttons = 0, texts = 0, fields = 0, elements = 0   // the walk's buttons, static texts, text fields, elements
+        /// TOOLTIP2: the candidate's AXRole as the scan's walk read it (AXWindow, AXHelpTag, anything else other; nil: not
+        /// read), and, for an AXUnknown window, the first condition of the passive rule it failed (nil: the rule did not run).
+        enum Role: String { case window = "AXWindow", helpTag = "AXHelpTag", other }
+        enum PassiveFail: String { case role, modal, focused, main, size, answer_role, walk_read, walk_limit, deadline }
+        var role: Role? = nil
+        var passiveFail: PassiveFail? = nil
+        mutating func noteRole(_ value: String) { role = value == "AXWindow" ? .window : value == "AXHelpTag" ? .helpTag : .other }
+        /// An AXSubrole as read: a named subrole as itself, any other value as other; an absent attribute as none.
+        mutating func noteSubrole(_ value: Any?, present: Bool) {
+            guard present else { subrole = .absent; return }
+            let named = (value as? String).flatMap { Subrole(rawValue: $0) }
+            subrole = named == nil || named == .absent || named == .other ? .other : named
+        }
+        /// A size in points: tiny (both sides < 120), small (area < 400×300), medium (area < 900×700), else large.
+        /// FIELDFIX1: the height (points) noteSize was given, for the unreadable-strip rule (DialogFailure.quietStripMaxHeight);
+        /// never emitted. nil: no size read.
+        var height: Double? = nil
+        mutating func noteSize(width: Double, height: Double) {
+            guard width.isFinite, height.isFinite, width >= 0, height >= 0 else { size = .unknown; return }
+            self.height = height
+            size = width < 120 && height < 120 ? .tiny : width * height < 400 * 300 ? .small : width * height < 900 * 700 ? .medium : .large
+        }
+        /// BLOCKER1: the walk's AXWebArea elements; whether the candidate is a sheet (an AXSheets member, whose subrole the scan
+        /// does not read); whether its button labels are exactly one of Chrome's JS-dialog sets. All from reads the walk made.
+        var webAreas = 0
+        var sheet = false
+        var jsButtons = false
+        /// AXModal was read as a CFBoolean false: an AXUnknown window that failed the passive rule only after its three flag
+        /// reads (AXModal, AXFocused, AXMain; TOOLTIP1's order). Any other window's AXModal was not read by the scan.
+        var modalReadFalse: Bool {
+            subrole == .unknown && passiveFail.map { [.focused, .main, .size, .answer_role, .walk_read, .walk_limit].contains($0) } == true
+        }
+        /// BLOCKER1 §1.3 for a candidate that was not bound, first match wins, from this candidate's facts only (no read):
+        /// any JS evidence (a sheet, a JS-dialog button set: the page's own dialog, perhaps still being built) → probe_unknown;
+        /// AXModal not read as false (only an AXUnknown window the passive rule stopped after its three flag reads counts as
+        /// read) → probe_unknown; an AXWebArea → chrome_web_popup; no button → chrome_transient; buttons with Chrome's UI
+        /// language en / zh_CN (Blocker.languageVerified) → chrome_bubble; otherwise probe_unknown.
+        var blocker: Blocker {
+            guard !sheet, !jsButtons, modalReadFalse else { return .probe_unknown }
+            if webAreas > 0 { return .chrome_web_popup }
+            if buttons == 0 { return .chrome_transient }
+            return Blocker.languageVerified ? .chrome_bubble : .probe_unknown
+        }
+        /// BLOCKER1 §1.3 for a bound dialog (a title, buttons, one parent window): pageDialogSurface's JS evidence (a sheet,
+        /// AXModal, a JS-dialog button set) → page_js_dialog; else an AXWebArea → chrome_web_popup; else Chrome's UI language
+        /// en / zh_CN → chrome_bubble; any other or unknown language → page_js_dialog (the reading before BLOCKER1).
+        func boundBlocker(js: Bool) -> Blocker {
+            js ? .page_js_dialog : webAreas > 0 ? .chrome_web_popup : Blocker.languageVerified ? .chrome_bubble : .page_js_dialog
+        }
+    }
+    /// BLOCKER1 (docs/blocker1-design.md §1.1): what is in the way, the words this side can name from its own scan. The bridge and
+    /// index.js name the other eleven from other facts. Never a title, text, label, id or coordinate.
+    enum Blocker: String {
+        case page_js_dialog, chrome_web_popup, chrome_transient, chrome_bubble, probe_unknown
+        /// Chrome's own windows, which do not suspend the page's scripts (stage 2: no binding, and the pre-checks go on).
+        var chromeOwn: Bool { self == .chrome_web_popup || self == .chrome_transient || self == .chrome_bubble }
+        /// Chrome's own JS-dialog button sets: alert, confirm / prompt, "Leave site?", "Reload site?" (BLOCKER1: the last pair,
+        /// found in the installed Chrome 157 / 158 en, en_GB and zh_CN locale.pak; which dialog uses it is inferred from
+        /// Chromium's resource names). Whole-set equality. With sheet membership or AXModal, the positive evidence that a
+        /// window is the page's own dialog.
+        static let jsDialogSets: [Set<String>] = [["OK"], ["OK", "Cancel"], ["Leave", "Cancel"], ["Reload", "Cancel"],
+                                                  ["确定"], ["确定", "取消"], ["离开", "取消"], ["重新加载", "取消"]]
+        /// Whether Chrome's UI language is one whose JS-dialog labels jsDialogSets holds. Read only when a rule needs it, at most
+        /// once until `languageCache` is cleared (chromectl: one process per probe; the helper clears it per inspection).
+        /// `language` is wired by chromectl and the helper (ChromeNative.chromeUILanguageNow); unwired (tests, any other
+        /// build) it is false: then a window with buttons is never taken for Chrome's own.
+        static var language: () -> Bool = { false }
+        static var languageCache: Bool? = nil
+        static var languageVerified: Bool {
+            if let known = languageCache { return known }
+            let read = language()
+            languageCache = read
+            return read
+        }
+    }
+    /// FIELDFIX1 (field 2026-11-24: a link's status bubble refused every call at native_attribute_read, nothing on the row
+    /// said which read). For a native_attribute_read / native_children_read stop: the attribute whose read failed, the AXError
+    /// as a word, the walk depth of the element it was read on (0: the window; none: the application's window list), and why
+    /// the unreadable-strip rule did not let that window by. Closed words and a clamped depth; never a value.
+    enum ReadAt: String {
+        case windows, subrole, role, title, description, value, children, other
+        init(key: String) {
+            switch key {
+            case "AXWindows": self = .windows
+            case "AXSubrole": self = .subrole
+            case "AXRole": self = .role
+            case "AXTitle": self = .title
+            case "AXDescription": self = .description
+            case "AXValue": self = .value
+            case "AXChildren": self = .children
+            default: self = .other
+            }
+        }
+    }
+    enum ReadStatus: String {
+        case no_value, unsupported, failure, illegal_argument, not_implemented, api_disabled, nil_value, not_list, other
+        /// `status` as read (its raw value, the SDK's AXError codes); success with no value is nil_value.
+        init(raw: Int32) {
+            switch raw {
+            case 0: self = .nil_value
+            case -25212: self = .no_value
+            case -25205: self = .unsupported
+            case -25200: self = .failure
+            case -25201: self = .illegal_argument
+            case -25208: self = .not_implemented
+            case -25211: self = .api_disabled
+            default: self = .other
+            }
+        }
+    }
+    /// The first condition of the unreadable-strip rule a window failed: a sheet, an AXSubrole that was read and is not AXUnknown,
+    /// a passive-rule step (role, modal, focused, main, answer_role, deadline; rule: the rule gave no word), the height, or a stop
+    /// at a point the rule does not cover.
+    enum QuietFail: String { case sheet, subrole, role, modal, focused, main, answer_role, deadline, rule, height, point }
+    /// FIELDFIX1: which case of the rule let a window by: its AXSubrole read failed (subrole), or a read in its walk did (walk).
+    enum QuietCase: String { case subrole, walk }
+    struct Quiet { let kind: QuietCase; let readAt: ReadAt?; let readStatus: ReadStatus?; let readDepth: Int?
+        /// The pass's closed facts for the no-dialog reply (chromectl dialog, Owner.inspect, chromeWindowsReply).
+        var facts: [String: Any] {
+            var r: [String: Any] = ["dialogQuiet": kind.rawValue]
+            if let a = readAt { r["dialogReadAt"] = a.rawValue }
+            if let s = readStatus { r["dialogReadStatus"] = s.rawValue }
+            if let d = readDepth { r["dialogReadDepth"] = min(12, max(0, d)) }
+            return r
+        }
+    }
+    /// FIELDFIX1: an extra Chrome window some AX reads of which fail is not a dialog when it reads as AXWindow or AXHelpTag,
+    /// AXModal, AXFocused and AXMain each a CFBoolean false, and is under this many points tall (a one-line strip: Chrome's
+    /// status bubble is ~25 pt; a page's JS dialog or a permission prompt carries a title or message and a row of buttons).
+    static let quietStripMaxHeight = 48.0
+    /// FIELDFIX1: the last scan's pass of such a window (axPageDialog sets it; nil: none). One scan at a time per process.
+    static var quiet: Quiet? = nil
+    var readAt: ReadAt? = nil
+    var readStatus: ReadStatus? = nil
+    var readDepth: Int? = nil
+    var quietFail: QuietFail? = nil
+    var dialogFinalReason: FinalReason? = nil
+    var dialogAmbiguity: Ambiguity? = nil
+    var candidate: Candidate? = nil
+    var dialogCounts: (candidates: Int, standards: Int, rows: Int)? = nil
+    /// BLOCKER1 stage 2: at inspect, several candidates each Chrome's own by Candidate.blocker (axPageDialog); nil otherwise.
+    var chromeWindows: [Blocker]? = nil
+    /// BLOCKER1 stage 2: the Chrome windows this refusal is really about when every candidate is Chrome's own, for the callers
+    /// that then answer "no page dialog" with them (chromectl dialog, Owner.inspect): native_dialog_final's one candidate
+    /// (no_buttons or no_title, never cut by the deadline), or the inspect stage's several. nil: the refusal stands.
+    var passWindows: [Blocker]? {
+        if code == "dialog_probe_unknown", stage == "dialog_inspect", dialogProbePoint == .native_dialog_final,
+           let reason = dialogFinalReason, reason != .deadline, let c = candidate, c.blocker.chromeOwn { return [c.blocker] }
+        // chromeWindows is set only when every candidate was walked and named Chrome's own (axPageDialog).
+        if code == "dialog_ambiguous", stage == "dialog_inspect", dialogAmbiguity == .candidates, let words = chromeWindows,
+           words.count >= 2 { return words }
+        return nil
+    }
     var json: [String: Any] {
         var result: [String: Any] = ["ok": false, "error": code, "stage": stage, "inputDelivery": delivery,
          "message": "无法完整确认指定原生对话框；请检查当前状态，不要重复发送。"]
@@ -33,6 +201,35 @@ struct DialogFailure: Error {
         if code == "dialog_probe_unknown", ["dialog_inspect", "dialog_binding", "native_read_deadline"].contains(stage), let retries = axRetries {
             result["axRetries"] = retries
             if let status = axError { result["axError"] = status }
+        }
+        // DIALOGDIAG1: native_dialog_final's reason; dialog_ambiguous's kind (candidates at inspect only, a rect kind at binding
+        // only) and, at binding, its counts (0–64 each); the candidate's closed facts on both (role counts 0–99, elements 0–600).
+        let finalStop = code == "dialog_probe_unknown" && stage == "dialog_inspect" && dialogProbePoint == .native_dialog_final
+        let ambiguous = code == "dialog_ambiguous" && (stage == "dialog_inspect" || stage == "dialog_binding")
+        if finalStop, let reason = dialogFinalReason { result["dialogFinalReason"] = reason.rawValue }
+        if ambiguous, let kind = dialogAmbiguity, (kind == .candidates) == (stage == "dialog_inspect") {
+            result["dialogAmbiguity"] = kind.rawValue
+        }
+        if ambiguous, stage == "dialog_binding", let n = dialogCounts {
+            let bound = { (v: Int) in min(max(v, 0), 64) }
+            result["dialogCounts"] = "c\(bound(n.candidates))s\(bound(n.standards))r\(bound(n.rows))"
+        }
+        if finalStop || (ambiguous && stage == "dialog_binding"), let c = candidate {
+            if let subrole = c.subrole { result["dialogCandSubrole"] = subrole.rawValue }
+            result["dialogCandSize"] = c.size.rawValue
+            let bound = { (v: Int, top: Int) in min(max(v, 0), top) }
+            result["dialogCandRoles"] = "b\(bound(c.buttons, 99))t\(bound(c.texts, 99))f\(bound(c.fields, 99))e\(bound(c.elements, 600))"
+            // TOOLTIP2: the candidate's role word; why an AXUnknown candidate was not passive (only with that subrole).
+            if let role = c.role { result["dialogCandRole"] = role.rawValue }
+            if c.subrole == .unknown, let fail = c.passiveFail { result["dialogPassiveFail"] = fail.rawValue }
+        }
+        // FIELDFIX1: which read stopped a native_attribute_read / native_children_read scan, and why the strip rule did not pass.
+        if code == "dialog_probe_unknown", stage == "dialog_inspect",
+           dialogProbePoint == .native_attribute_read || dialogProbePoint == .native_children_read, let at = readAt {
+            result["dialogReadAt"] = at.rawValue
+            if let status = readStatus { result["dialogReadStatus"] = status.rawValue }
+            if let depth = readDepth { result["dialogReadDepth"] = min(12, max(0, depth)) }
+            if let fail = quietFail { result["dialogQuietFail"] = fail.rawValue }
         }
         return result
     }
@@ -52,7 +249,15 @@ struct PageDialog {
     var identity: DialogIdentity? = nil
     var origin: String? = nil // Fresh value-only snapshot evidence; never instance authority.
     var templateComplete = true
+    // DIALOGDIAG1: what the scan saw of this window (its subrole, the walk's counts), for a binding refusal's closed facts.
+    var candidate: DialogFailure.Candidate? = nil
     var hasField: Bool { !fields.isEmpty }
+    /// BLOCKER1 stage 2: inspectBoundDialog did not bind this window because its candidate is Chrome's own: the callers answer
+    /// "no page dialog" with it. nil for a bound dialog (or one whose candidate is not Chrome's own).
+    var passWindows: [DialogFailure.Blocker]? {
+        guard identity == nil, let c = candidate, c.blocker.chromeOwn else { return nil }
+        return [c.blocker]
+    }
 }
 struct DialogParent {
     let cgWindow: Int, windowId: Int, tabId: Int, rect: CGRect
@@ -105,6 +310,54 @@ static func dialogOptions(_ args: [String]) throws -> [String: String] {
 
 
 struct ChromeWin { let id: Int; let rect: CGRect; let minimized: Bool; let index: Int? }
+
+/// BLOCKER1 stage 2: the dialog check's answer when only Chrome's own windows are open (chromectl dialog, Owner.inspect): no
+/// page dialog, and which kinds of Chrome window there are, as closed words (1–8 of them; never a title, text or label).
+static func chromeWindowsReply(_ words: [DialogFailure.Blocker]) -> [String: Any] {
+    noDialogReply(["ok": true, "known": true, "open": false, "chromeWindows": words.prefix(8).map { ["blocker": $0.rawValue] },
+     "inputDelivery": "not_sent", "stage": "dialog_inspect"])
+}
+/// FIELDFIX1: a "no page dialog" reply, with the closed facts of a window the last scan let by as an unreadable strip.
+static func noDialogReply(_ reply: [String: Any]) -> [String: Any] {
+    guard let quiet = DialogFailure.quiet else { return reply }
+    return reply.merging(quiet.facts) { a, _ in a }
+}
+/// BLOCKER1 §1.3: Chrome's UI language is one whose JS-dialog labels Blocker.jsDialogSets holds: English (en, en_GB use the
+/// same labels) or Simplified Chinese (zh_CN). Every source that is present must say so, and at least one must be present:
+/// Local State's `intl.app_locale` (the design's source) and the first entry of Chrome's own AppleLanguages (macOS: Chrome
+/// follows the app's language setting, then the system list; its first entry is used only when it is one of these, so an
+/// unsupported first entry that Chrome would skip fails closed). Pure: the caller reads; anything unreadable is false.
+static func chromeUILanguageVerified(localState: Data?, appleLanguages: [String]?) -> Bool {
+    func accepted(_ tag: String) -> Bool {
+        tag.range(of: "^(en([-_][A-Za-z]{2,3})?|zh[-_]CN|zh[-_]Hans([-_][A-Za-z]{2,3})?)$", options: .regularExpression) != nil
+    }
+    var sources = 0
+    if let data = localState {
+        guard let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        if let intl = state["intl"] {
+            guard let dict = intl as? [String: Any] else { return false }
+            if let locale = dict["app_locale"] {
+                guard let tag = locale as? String, accepted(tag) else { return false }
+                sources += 1
+            }
+        }
+    }
+    if let list = appleLanguages {
+        guard let first = list.first, accepted(first) else { return false }
+        sources += 1
+    }
+    return sources > 0
+}
+/// BLOCKER1: the real reads for chromeUILanguageVerified (chromectl and the helper wire Blocker.language to this): Local State
+/// in Chrome's data folder (CHROME_BRIDGE_CHROME_DIR as chromectl's chromeDataDir) and Chrome's effective AppleLanguages.
+/// Only `intl.app_locale` and the language list are looked at; nothing is kept or logged.
+static func chromeUILanguageNow() -> Bool {
+    let dir = ProcessInfo.processInfo.environment["CHROME_BRIDGE_CHROME_DIR"].flatMap { $0.isEmpty ? nil : $0 }
+        ?? NSHomeDirectory() + "/Library/Application Support/Google/Chrome"
+    let state = FileManager.default.contents(atPath: dir + "/Local State")
+    let languages = CFPreferencesCopyAppValue("AppleLanguages" as CFString, "com.google.Chrome" as CFString) as? [String]
+    return chromeUILanguageVerified(localState: state, appleLanguages: languages)
+}
 static func num(_ v: Any?) -> Int {
     if let n = v as? NSNumber { return n.intValue }
     if let s = v as? String { return Int(s) ?? 0 }
@@ -956,6 +1209,65 @@ func axIsChromePermissionPrompt(_ w: AXUIElement, pid: pid_t) -> Bool {
     return Popup.classify(popupShape(number, pid: pid), target: nil, bound: true).kind == "permission"
 }
 
+/// TOOLTIP1: a passive Chrome window (for example a tip shown while the pointer rests on an element) has nothing to answer
+/// and is not a page dialog. Passive only when all hold: the loop's subrole is AXUnknown (any other window: no read at all);
+/// AXRole is AXWindow or (TOOLTIP2) AXHelpTag, the role macOS gives a tip window; AXModal, AXFocused and AXMain each read as
+/// a CFBoolean false; AXSize reads as a size with both sides >= 0 and < 600 pt; a complete walk from the window (depth
+/// <= 12, at most 64 elements counting the window, every role read a string, every children read an element list or
+/// noValue) meets no role that can take an answer. Any failed, absent, transient or late read means not passive: the
+/// window stays a candidate and the scan runs exactly as before.
+/// TOOLTIP2: `failing` is set to the first condition an AXUnknown window failed (deadline when a read was refused past
+/// the scan's deadline), in closed words for the refusal's row; nil when passive or when the window is not AXUnknown.
+/// Reads are the Probe's own (`around`: the bounded messaging timeout; a Stop or the probe budget is kept in firstFailure
+/// for the scan's next read to raise, as with the benign checks) and stop at the scan's deadline. Never throws.
+func axIsPassiveChromeWindow(_ w: AXUIElement, subrole: String, until scanDeadline: Date,
+                             failing why: inout DialogFailure.Candidate.PassiveFail?) -> Bool {
+    why = nil
+    guard subrole == (kAXUnknownSubrole as String) else { return false }
+    var late = false
+    func read(_ e: AXUIElement, _ key: String) -> (status: AXError, value: CFTypeRef?) {
+        guard Date() < scanDeadline else { late = true; return (.cannotComplete, nil) }
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(e, key as CFString, &value)
+        return (status, status == .success ? value : nil)
+    }
+    func fail(_ reason: DialogFailure.Candidate.PassiveFail) -> Bool { why = late ? .deadline : reason; return false }
+    // Roles that can take an answer (press, choose, toggle or type). A secure text field is an AXTextField (subrole
+    // AXSecureTextField); "AXLink" has no HIServices constant (AppKit's NSAccessibility.Role.link). TOOLTIP2: AXList is a
+    // container, not one of them: what it holds is walked and judged by its own role (rows, cells, menu items, buttons,
+    // fields and links still disqualify).
+    let answers: Set<String> = [kAXButtonRole, kAXTextFieldRole, kAXTextAreaRole, kAXCheckBoxRole, kAXRadioButtonRole,
+        kAXPopUpButtonRole, kAXMenuButtonRole, kAXComboBoxRole, "AXLink", kAXSliderRole, kAXMenuItemRole,
+        kAXIncrementorRole, kAXDisclosureTriangleRole, kAXColorWellRole, kAXDateFieldRole, kAXTimeFieldRole, kAXMenuBarItemRole,
+        kAXTableRole, kAXOutlineRole, kAXBrowserRole, kAXRowRole, kAXCellRole]
+    guard let role = read(w, kAXRoleAttribute).value as? String,
+          role == (kAXWindowRole as String) || role == (kAXHelpTagRole as String) else { return fail(.role) }
+    for key in [kAXModalAttribute, kAXFocusedAttribute, kAXMainAttribute] {
+        guard let flag = read(w, key).value, CFGetTypeID(flag) == CFBooleanGetTypeID(), flag as? Bool == false else {
+            return fail(key == kAXModalAttribute ? .modal : key == kAXFocusedAttribute ? .focused : .main)
+        }
+    }
+    var size = CGSize(width: 0, height: 0)
+    guard let s = read(w, kAXSizeAttribute).value, CFGetTypeID(s) == AXValueGetTypeID(), AXValueGetType(s as! AXValue) == .cgSize,
+          AXValueGetValue(s as! AXValue, .cgSize, &size),
+          size.width >= 0, size.height >= 0, size.width < 600, size.height < 600 else { return fail(.size) }   // NaN and ±inf fail too
+    var stopped = DialogFailure.Candidate.PassiveFail.walk_read   // which walk condition ended it (a read, unless set below)
+    var seen = 0
+    func walk(_ e: AXUIElement, _ role: String, _ depth: Int) -> Bool {
+        seen += 1
+        guard depth <= 12, seen <= 64 else { stopped = .walk_limit; return false }
+        guard !answers.contains(role) else { stopped = .answer_role; return false }
+        let children = read(e, kAXChildrenAttribute)
+        if children.status == .noValue { return true }
+        guard children.status == .success, let kids = children.value as? [AXUIElement] else { return false }
+        for kid in kids {
+            guard let kidRole = read(kid, kAXRoleAttribute).value as? String, walk(kid, kidRole, depth + 1) else { return false }
+        }
+        return true
+    }
+    return walk(w, role, 0) || fail(stopped)
+}
+
 func axPageDialog(pid: pid_t) throws -> PageDialog? {
     let deadline = Date().addingTimeInterval(4)
     // A busy target (cannotComplete) or an element gone mid-scan (invalidUIElement) proves nothing either
@@ -964,6 +1276,9 @@ func axPageDialog(pid: pid_t) throws -> PageDialog? {
     var retries = 0, lastStatus: AXError? = nil
     func scan() throws -> PageDialog? {
     var seen = 0
+    DialogFailure.quiet = nil
+    // FIELDFIX1: the walk depth of the element being read (0: a window; nil: the application), for a failed read's facts.
+    var depthNow: Int? = nil
     func attr(_ e: AXUIElement, _ key: String, optional: Bool = false) throws -> CFTypeRef? {
         guard Date() < deadline else { throw DialogFailure(code: "dialog_probe_unknown", stage: "dialog_inspect", dialogProbePoint: .native_attribute_deadline) }
         AXUIElementSetMessagingTimeout(e, axMessagingTimeout)
@@ -971,15 +1286,58 @@ func axPageDialog(pid: pid_t) throws -> PageDialog? {
         let status = AXUIElementCopyAttributeValue(e, key as CFString, &value)
         if optional && (status == .noValue || status == .attributeUnsupported) { return nil }
         if status == .cannotComplete || status == .invalidUIElement { throw TransientRead(point: .native_attribute_read, status: status) }
-        guard status == .success, value != nil else { throw DialogFailure(code: "dialog_probe_unknown", stage: "dialog_inspect", dialogProbePoint: .native_attribute_read) }
+        guard status == .success, value != nil else {
+            var failure = DialogFailure(code: "dialog_probe_unknown", stage: "dialog_inspect", dialogProbePoint: .native_attribute_read)
+            failure.readAt = DialogFailure.ReadAt(key: key)
+            failure.readStatus = DialogFailure.ReadStatus(raw: status.rawValue)
+            failure.readDepth = depthNow
+            throw failure
+        }
         return value
+    }
+    /// FIELDFIX1: why window `w` is not an unreadable strip, nil when it is: the passive rule's own reads (role, the three flags,
+    /// size, walk: `passive`, `why`) proved AXWindow / AXHelpTag and AXModal, AXFocused, AXMain each a CFBoolean false, and one
+    /// bounded AXSize read (axDialogCandidateLook) gives a height above 0 and under quietStripMaxHeight.
+    func quietStripFail(_ w: AXUIElement, passive: Bool, why: DialogFailure.Candidate.PassiveFail?) -> DialogFailure.QuietFail? {
+        if !passive {
+            guard let why = why else { return .rule }
+            switch why {
+            case .size, .walk_read, .walk_limit: break
+            case .role: return .role
+            case .modal: return .modal
+            case .focused: return .focused
+            case .main: return .main
+            case .answer_role: return .answer_role
+            case .deadline: return .deadline
+            }
+        }
+        var look = DialogFailure.Candidate()
+        axDialogCandidateLook(w, into: &look, sheet: false, until: deadline)
+        guard let height = look.height, height > 0, height < DialogFailure.quietStripMaxHeight else { return .height }
+        return nil
     }
     guard let wins = try attr(AXUIElementCreateApplication(pid), kAXWindowsAttribute) as? [AXUIElement], wins.count <= 64 else {
         throw DialogFailure(code: "dialog_probe_unknown", stage: "dialog_inspect", dialogProbePoint: .native_windows_shape)
     }
     var candidates: [AXUIElement] = []
+    // DIALOGDIAG1: each candidate's AXSubrole as this loop read it (a window's); nil for a sheet, whose subrole is not read here.
+    var candidateSubroles: [String?] = []
+    // TOOLTIP2: beside it, why an AXUnknown window was not passive (nil for any other window and for a sheet).
+    var candidatePassiveFails: [DialogFailure.Candidate.PassiveFail?] = []
     for w in wins {
-        guard let subrole = try attr(w, kAXSubroleAttribute) as? String else {
+        depthNow = 0
+        let subroleValue: CFTypeRef?
+        do { subroleValue = try attr(w, kAXSubroleAttribute) }
+        catch var failure as DialogFailure where failure.dialogProbePoint == .native_attribute_read {
+            // FIELDFIX1: a window whose AXSubrole cannot be read is let by only as an unreadable strip (quietStripFail), with the
+            // passive rule run as for an AXUnknown window; anything else keeps the refusal, now saying why.
+            var passiveFail: DialogFailure.Candidate.PassiveFail? = nil
+            let passive = axIsPassiveChromeWindow(w, subrole: "AXUnknown", until: deadline, failing: &passiveFail)
+            if let fail = quietStripFail(w, passive: passive, why: passiveFail) { failure.quietFail = fail; throw failure }
+            DialogFailure.quiet = DialogFailure.Quiet(kind: .subrole, readAt: failure.readAt, readStatus: failure.readStatus, readDepth: 0)
+            continue
+        }
+        guard let subrole = subroleValue as? String else {
             throw DialogFailure(code: "dialog_probe_unknown", stage: "dialog_inspect", dialogProbePoint: .native_subrole_shape)
         }
         if subrole == (kAXStandardWindowSubrole as String) {
@@ -988,24 +1346,33 @@ func axPageDialog(pid: pid_t) throws -> PageDialog? {
                     throw DialogFailure(code: "dialog_probe_unknown", stage: "dialog_inspect", dialogProbePoint: .native_sheets_shape)
                 }
                 candidates.append(contentsOf: sheets)
+                candidateSubroles.append(contentsOf: sheets.map { _ in nil })
+                candidatePassiveFails.append(contentsOf: sheets.map { _ in nil })
             }
             continue
         }
         if axIsWindowSharingIndicator(w) || axIsInputSourceIndicator(w, pid: pid) || axIsChromeTranslationBubble(w) { continue }
         if axIsChromePermissionPrompt(w, pid: pid) { continue }   // PERM1 ruling 2: answered inside the input hold
+        var passiveFail: DialogFailure.Candidate.PassiveFail? = nil
+        if axIsPassiveChromeWindow(w, subrole: subrole, until: deadline, failing: &passiveFail) { continue }   // TOOLTIP1: a tip, nothing to answer
         candidates.append(w)
+        candidateSubroles.append(subrole)
+        candidatePassiveFails.append(passiveFail)
     }
     var unique: [AXUIElement] = []
     for candidate in candidates where !unique.contains(where: { CFEqual($0, candidate) }) { unique.append(candidate) }
-    guard unique.count <= 1 else { throw DialogFailure(code: "dialog_ambiguous", stage: "dialog_inspect") }
-    guard let w = unique.first else { return nil }
     var texts: [String] = [], buttons: [(String, AXUIElement)] = [], fields: [AXUIElement] = [], descriptor: [String] = []
-    var templateComplete = true
+    var templateComplete = true, staticTexts = 0
+    var windowRole: String? = nil   // TOOLTIP2: the candidate's own AXRole, as this walk read it (no extra read)
+    var webAreas = 0   // BLOCKER1: AXWebArea elements in the walk (the role the walk reads anyway; no extra read)
     func walk(_ e: AXUIElement, _ depth: Int, _ path: String) throws {
         seen += 1
+        depthNow = depth
         guard depth <= 12, seen <= 600, let role = try attr(e, kAXRoleAttribute) as? String else {
             throw DialogFailure(code: "dialog_probe_unknown", stage: "dialog_inspect", dialogProbePoint: .native_walk_guard)
         }
+        if depth == 0 { windowRole = role }
+        if role == "AXWebArea" { webAreas += 1 }
         descriptor.append(path + ":" + role + ":" + String(CFHash(e)))
         if role == (kAXButtonRole as String) {
             let titleValue = try attr(e, kAXTitleAttribute, optional: true)
@@ -1015,6 +1382,7 @@ func axPageDialog(pid: pid_t) throws -> PageDialog? {
             guard let label = labelValue as? String, !label.isEmpty else { throw DialogFailure(code: "dialog_probe_unknown", stage: "dialog_inspect", dialogProbePoint: .native_button_label) }
             buttons.append((label, e)); descriptor.append(label)
         } else if role == (kAXStaticTextRole as String) {
+            staticTexts += 1
             guard let value = try attr(e, kAXValueAttribute) as? String else { throw DialogFailure(code: "dialog_probe_unknown", stage: "dialog_inspect", dialogProbePoint: .native_text_value) }
             descriptor.append(value)
             let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1027,19 +1395,91 @@ func axPageDialog(pid: pid_t) throws -> PageDialog? {
         if status == .noValue { return }
         if status == .cannotComplete || status == .invalidUIElement { throw TransientRead(point: .native_children_read, status: status) }
         guard status == .success, let kids = kidsValue as? [AXUIElement] else {
-            throw DialogFailure(code: "dialog_probe_unknown", stage: "dialog_inspect", dialogProbePoint: .native_children_read)
+            var failure = DialogFailure(code: "dialog_probe_unknown", stage: "dialog_inspect", dialogProbePoint: .native_children_read)
+            failure.readAt = .children
+            failure.readStatus = status == .success ? .not_list : DialogFailure.ReadStatus(raw: status.rawValue)
+            failure.readDepth = depth
+            throw failure
         }
         for (i, child) in kids.enumerated() { try walk(child, depth + 1, path + "." + String(i)) }
     }
-    try walk(w, 0, "0")
-    guard Date() < deadline, !buttons.isEmpty, let title = try attr(w, kAXTitleAttribute) as? String else {
-        throw DialogFailure(code: "dialog_probe_unknown", stage: "dialog_inspect", dialogProbePoint: .native_dialog_final)
+    /// BLOCKER1: the candidate at `index` (of candidates) as the walk just saw it: DIALOGDIAG1's facts, and the JS evidence and
+    /// web areas Candidate.blocker reads.
+    func seenCandidate(_ index: Int) -> DialogFailure.Candidate {
+        var c = DialogFailure.Candidate(buttons: buttons.count, texts: staticTexts, fields: fields.count, elements: seen)
+        if let subrole = candidateSubroles[index] { c.noteSubrole(subrole, present: true) }
+        if let role = windowRole { c.noteRole(role) }
+        c.passiveFail = candidatePassiveFails[index]
+        let labels = buttons.map { $0.0 }
+        c.webAreas = webAreas
+        c.sheet = candidateSubroles[index] == nil
+        c.jsButtons = Set(labels).count == labels.count && DialogFailure.Blocker.jsDialogSets.contains(Set(labels))
+        return c
+    }
+    guard unique.count <= 1 else {
+        // BLOCKER1 stage 2: several candidates. Only when every one is an AXUnknown window whose AXModal the passive rule read
+        // as false (no walk is spent otherwise), each is walked as the one candidate is below and named by Candidate.blocker;
+        // when every one is Chrome's own the refusal carries them (passWindows) and the callers answer "no page dialog". Any
+        // failed read, a Stop or the deadline leaves the refusal exactly as before (firstFailure still surfaces a Stop).
+        var failure = DialogFailure(code: "dialog_ambiguous", stage: "dialog_inspect", dialogAmbiguity: .candidates)
+        let indices = unique.compactMap { u in candidates.firstIndex(where: { CFEqual($0, u) }) }
+        let eligible = unique.count <= 8 && indices.count == unique.count && indices.allSatisfy { i in
+            var c = DialogFailure.Candidate()
+            if let subrole = candidateSubroles[i] { c.noteSubrole(subrole, present: true) }
+            c.passiveFail = candidatePassiveFails[i]
+            return c.modalReadFalse
+        }
+        if eligible {
+            var words: [DialogFailure.Blocker] = []
+            for (u, i) in zip(unique, indices) {
+                texts = []; buttons = []; fields = []; descriptor = []; staticTexts = 0; windowRole = nil; webAreas = 0
+                guard (try? walk(u, 0, "0")) != nil else { words = []; break }
+                let word = seenCandidate(i).blocker
+                guard word.chromeOwn else { words = []; break }
+                words.append(word)
+            }
+            if words.count == unique.count { failure.chromeWindows = words }
+        }
+        throw failure
+    }
+    guard let w = unique.first else { return nil }
+    do { try walk(w, 0, "0") }
+    catch var failure as DialogFailure where failure.dialogProbePoint == .native_attribute_read || failure.dialogProbePoint == .native_children_read {
+        // FIELDFIX1: the one candidate's walk hit an unreadable element. A window (not a sheet) of subrole AXUnknown that the
+        // passive rule stopped only at its size or its walk (so AXRole, AXModal, AXFocused, AXMain were read and passed), whose
+        // walk met no button or text field before the failed read, is an unreadable strip when under quietStripMaxHeight tall:
+        // no dialog. Any other candidate keeps the refusal, saying why.
+        let index = candidates.firstIndex(where: { CFEqual($0, w) }) ?? 0
+        let fail: DialogFailure.QuietFail?
+        if candidateSubroles[index] == nil { fail = .sheet }
+        else if candidateSubroles[index] != "AXUnknown" { fail = .subrole }
+        // The part it could read already holds an answer, or the failed read was a button's label (AXDescription is read only there).
+        else if !buttons.isEmpty || !fields.isEmpty || failure.readAt == .description { fail = .answer_role }
+        else { fail = quietStripFail(w, passive: false, why: candidatePassiveFails[index]) }
+        if let fail = fail { failure.quietFail = fail; throw failure }
+        DialogFailure.quiet = DialogFailure.Quiet(kind: .walk, readAt: failure.readAt, readStatus: failure.readStatus, readDepth: failure.readDepth)
+        return nil
+    }
+    // DIALOGDIAG1: the candidate as the walk saw it (unique.first is candidates[0], so its subrole is candidateSubroles[0]).
+    var candidate = seenCandidate(0)
+    // The same three checks in the same order as before (one clock read, then the buttons, then the title read); the
+    // refusal now names the one that stopped it.
+    var finalReason = DialogFailure.FinalReason.deadline, finalTitle: String? = nil
+    depthNow = 0
+    if Date() < deadline {
+        finalReason = .no_buttons
+        if !buttons.isEmpty { finalReason = .no_title; finalTitle = try attr(w, kAXTitleAttribute) as? String }
+    }
+    guard let title = finalTitle else {
+        axDialogCandidateLook(w, into: &candidate, sheet: candidateSubroles[0] == nil, until: deadline)
+        throw DialogFailure(code: "dialog_probe_unknown", stage: "dialog_inspect", dialogProbePoint: .native_dialog_final,
+                            dialogFinalReason: finalReason, candidate: candidate)
     }
     descriptor.append(title)
     templateComplete = templateComplete && texts.count <= 32 && buttons.count <= 8 &&
         buttons.allSatisfy { $0.0.utf16.count <= 256 } && ([title] + texts + buttons.map { $0.0 }).joined().utf16.count <= 4096
     return PageDialog(title: title, texts: texts, buttons: buttons, fields: fields, window: w,
-                      descriptor: descriptor, templateComplete: templateComplete)
+                      descriptor: descriptor, templateComplete: templateComplete, candidate: candidate)
     }
     while true {
         do { return try scan() }
@@ -1064,6 +1504,27 @@ func axPageDialog(pid: pid_t) throws -> PageDialog? {
             throw failure
         }
     }
+}
+
+/// DIALOGDIAG1: native_dialog_final's look at its candidate, for the refusal's closed words only: the window's AXSize, and its
+/// AXSubrole when the scan did not read it (a sheet). At most two bounded reads, outside `around`: it never throws, rescans
+/// or records a failure, so the refusal stays the one the scan made. Skipped after a Stop or probe cut (firstFailure) and
+/// past either deadline (the size then stays unknown).
+func axDialogCandidateLook(_ w: AXUIElement, into c: inout DialogFailure.Candidate, sheet: Bool, until scanDeadline: Date) {
+    guard firstFailure == nil, Date() < scanDeadline, ProcessInfo.processInfo.systemUptime < deadline,
+          ApplicationServices.AXUIElementSetMessagingTimeout(w, axMessagingTimeout) == .success else { return }
+    var value: CFTypeRef?
+    if sheet {
+        let status = ApplicationServices.AXUIElementCopyAttributeValue(w, kAXSubroleAttribute as CFString, &value)
+        if status == .success { c.noteSubrole(value, present: true) }
+        else if status == .noValue || status == .attributeUnsupported { c.noteSubrole(nil, present: false) }
+    }
+    var size = CGSize(width: 0, height: 0)
+    value = nil
+    guard ApplicationServices.AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &value) == .success, let s = value,
+          CFGetTypeID(s) == AXValueGetTypeID(), AXValueGetType(s as! AXValue) == .cgSize,
+          AXValueGetValue(s as! AXValue, .cgSize, &size) else { return }
+    c.noteSize(width: Double(size.width), height: Double(size.height))
 }
 
 /// The pause between whole-scan rescans; the next read still checks Stop and both deadlines.
@@ -1100,6 +1561,9 @@ func inspectBoundDialog(pid: pid_t, target: [String: Any]?) throws -> PageDialog
         }
         return nil
     }
+    // BLOCKER1 stage 2: Chrome's own window (Candidate.blocker) is no page dialog: it is not bound (no binding reads, no binding
+    // refusal); the callers answer "no page dialog" with it (PageDialog.passWindows). Nothing can be answered on it here.
+    if d.candidate?.blocker.chromeOwn == true { return d }
     let currentRows = try snapshot(pid).filter { !$0.minimized }
     let chromeRows = currentRows.map { ($0.id, $0.activeTab, $0.bounds) }
     guard let cg = axWindowNumber(d.window),
@@ -1151,15 +1615,32 @@ func inspectBoundDialog(pid: pid_t, target: [String: Any]?) throws -> PageDialog
         }
     }
     var parents: [DialogParent] = []
+    // DIALOGDIAG1: a binding ambiguity keeps its kind, bounded counts (the one candidate, the AX standard windows and the Chrome
+    // rows, neither minimized) and the candidate's closed facts with its verified AX size; never a rect, title or id.
+    func ambiguity(_ failure: DialogFailure, _ kind: DialogFailure.Ambiguity?) -> DialogFailure {
+        var f = failure, c = d.candidate
+        c?.noteSize(width: Double(dialogRect.width), height: Double(dialogRect.height))
+        f.dialogAmbiguity = kind; f.candidate = c; f.dialogCounts = (1, standards.count, chromeRows.count)
+        return f
+    }
     for (_, n, r) in standards {
         let matches = chromeRows.filter { sameRect($0.2, r) }
-        guard matches.count == 1, standards.filter({ sameRect($0.2, r) }).count == 1 else { throw DialogFailure(code: "dialog_ambiguous", stage: "dialog_binding") }
+        guard matches.count == 1, standards.filter({ sameRect($0.2, r) }).count == 1 else {
+            // The same two checks, named in their order: this rect's Chrome rows (none, several), then its AX windows.
+            throw ambiguity(DialogFailure(code: "dialog_ambiguous", stage: "dialog_binding"),
+                            matches.isEmpty ? .rect_no_chrome_row : matches.count > 1 ? .rect_many_chrome_rows : .rect_shared_by_windows)
+        }
         parents.append(DialogParent(cgWindow: n, windowId: matches[0].0, tabId: matches[0].1, rect: r))
     }
     // Missing AX standard windows might hide an overlapping Chrome parent.
     guard parents.count == chromeRows.count else { throw DialogFailure(code: "dialog_probe_unknown", stage: "dialog_binding") }
-    d.identity = try bindDialog(pid: Int(pid), dialogCG: cg, dialogRect: dialogRect, descriptor: d.descriptor,
-                                parents: parents, attachments: attachments, target: target)
+    do {
+        d.identity = try bindDialog(pid: Int(pid), dialogCG: cg, dialogRect: dialogRect, descriptor: d.descriptor,
+                                    parents: parents, attachments: attachments, target: target)
+    } catch let failure as DialogFailure where failure.code == "dialog_ambiguous" {
+        // bindDialog: the dialog lies inside more than one parent window (no kind word: counts and candidate facts only).
+        throw ambiguity(failure, nil)
+    }
     if let identity = d.identity, let row = currentRows.first(where: { $0.id == identity.windowId && $0.activeTab == identity.tabId }),
        let url = row.tabURLs[identity.tabId] { d.origin = ChromeNative.promptOrigin(url) }
     return d
@@ -1655,8 +2136,9 @@ enum Popup {
     static let allowOrder = ["Allow this time", "Allow", "允许"]
     static let roles: Set<String> = ["AXGroup", "AXStaticText", "AXImage", "AXButton"]
     /// r1 A4: Chrome's own JS-dialog button sets (alert, confirm/prompt, "Leave site?"; en, zh_CN) [INF: live check]: with
-    /// sheet membership or AXModal, the positive evidence that a pre-check dialog is the page's own (D's domain).
-    static let jsDialogSets: [Set<String>] = [["OK"], ["OK", "Cancel"], ["Leave", "Cancel"], ["确定"], ["确定", "取消"], ["离开", "取消"]]
+    /// sheet membership or AXModal, the positive evidence that a pre-check dialog is the page's own (D's domain). BLOCKER1: one
+    /// list, kept with the scan's classification (DialogFailure.Blocker; it adds "Reload site?").
+    static let jsDialogSets = DialogFailure.Blocker.jsDialogSets
 
     /// kind: permission | translate | indicator | js_dialog | window | unknown. button: the index (into Shape.labels) of
     /// the one button to press, only for a positively identified, bound permission prompt or translate bubble.
@@ -2166,13 +2648,31 @@ extension ChromeNative {
             let d: PageDialog?
             if dry { return try inspectDry(t, existing: existing) }
             try identity(t.chromePid)
+            // BLOCKER1: Chrome's UI language, read again for this inspection only if a rule needs it.
+            DialogFailure.Blocker.language = { ChromeNative.chromeUILanguageNow() }
+            DialogFailure.Blocker.languageCache = nil
             let p = probe()
-            d = try p.inspect(pid: t.chromePid, target: t.json)
+            // BLOCKER1 stage 2: only Chrome's own windows: no page dialog to answer here, and which kinds (never registered).
+            do { d = try p.inspect(pid: t.chromePid, target: t.json) }
+            catch let e as DialogFailure where e.passWindows != nil {
+                if existing != nil { throw Failure("dialog_identity_mismatch", "dialog_recheck") }
+                return ChromeNative.chromeWindowsReply(e.passWindows ?? [])
+            }
             guard let current = d else {
                 if existing != nil { throw Failure("dialog_identity_mismatch", "dialog_recheck") }
-                return ["ok": true, "known": true, "open": false, "inputDelivery": "not_sent"]
+                return ChromeNative.noDialogReply(["ok": true, "known": true, "open": false, "inputDelivery": "not_sent"])   // FIELDFIX1
+            }
+            if let words = current.passWindows {
+                if existing != nil { throw Failure("dialog_identity_mismatch", "dialog_recheck") }
+                return ChromeNative.chromeWindowsReply(words)
             }
             guard let currentIdentity = current.identity else { throw Failure("dialog_probe_unknown", "dialog_binding") }
+            // BLOCKER1: what the bound dialog is (pageDialogSurface's JS evidence, then Candidate.boundBlocker); answer_dialog
+            // presses only a page_js_dialog (index.js answerDialogTool). A Stop during these reads surfaces as itself.
+            let surface = p.pageDialogSurface(current, pid: t.chromePid)
+            try p.check()
+            let blocker = current.candidate?.boundBlocker(js: surface.surface == "js_dialog") ??
+                (surface.surface == "js_dialog" ? .page_js_dialog : .probe_unknown)
             let key: String
             if let old = existing {
                 guard let original = dialogs[old], dialogTargets[old] == t, sameDialog(original, current) else {
@@ -2185,7 +2685,8 @@ extension ChromeNative {
             }
             var wire = currentIdentity.json
             wire["token"] = key; wire["dialogToken"] = key
-            return ["ok": true, "known": true, "open": true, "title": current.title, "texts": current.texts,
+            return ["ok": true, "known": true, "open": true, "surface": surface.surface, "blocker": blocker.rawValue,
+                    "title": current.title, "texts": current.texts,
                     "buttons": current.buttons.map { $0.0 }, "hasField": current.hasField,
                     "identity": wire, "complete": current.templateComplete, "origin": current.origin as Any? ?? NSNull(),
                     "originEvidence": current.origin == nil ? "unverified" : "native_current_snapshot", "inputDelivery": "not_sent"]
@@ -2201,9 +2702,16 @@ extension ChromeNative {
             let origin = rows.first(where: { $0.id == t.windowId && $0.activeTab == t.tabId })?.tabURLs[t.tabId].flatMap(ChromeNative.promptOrigin)
             guard let config = dryConfig["dialog"] as? [String: Any], config["open"] as? Bool != false else {
                 if existing != nil { throw Failure("dialog_identity_mismatch", "dialog_recheck") }
+                // BLOCKER1 (fixtures): Chrome's own windows only, named by the fixture's closed words.
+                if let raw = (dryConfig["dialog"] as? [String: Any])?["chromeWindows"] as? [String] {
+                    let words = raw.compactMap { DialogFailure.Blocker(rawValue: $0) }.filter { $0.chromeOwn }
+                    if !words.isEmpty, words.count == raw.count { return ChromeNative.chromeWindowsReply(words) }
+                }
                 return ["ok": true, "known": true, "open": false, "inputDelivery": "not_sent"]
             }
             let instance = config["instance"] as? String ?? "A"
+            // BLOCKER1 (fixtures): the fixture's word, else a page's own dialog (what dry fixtures model).
+            let blocker = (config["blocker"] as? String).flatMap { DialogFailure.Blocker(rawValue: $0) } ?? .page_js_dialog
             let key: String
             if let old = existing {
                 guard dryDialogInstances[old] == instance, dialogTargets[old] == t else { throw Failure("dialog_identity_mismatch", "dialog_recheck") }
@@ -2212,7 +2720,8 @@ extension ChromeNative {
             var wire = t.json
             wire["version"] = 1; wire["dialogCgWindow"] = config["dialogCgWindow"] ?? 21
             wire["token"] = key; wire["dialogToken"] = key
-            return ["ok": true, "known": true, "open": true, "title": config["title"] ?? "fixture", "texts": config["texts"] ?? [],
+            return ["ok": true, "known": true, "open": true, "surface": blocker == .page_js_dialog ? "js_dialog" : "browser",
+                    "blocker": blocker.rawValue, "title": config["title"] ?? "fixture", "texts": config["texts"] ?? [],
                     "buttons": config["buttons"] ?? ["OK", "Cancel"], "hasField": (config["fields"] as? Int ?? 0) > 0,
                     "identity": wire, "complete": config["complete"] as? Bool ?? true, "origin": origin as Any? ?? NSNull(),
                     "originEvidence": origin == nil ? "unverified" : "native_current_snapshot", "inputDelivery": "not_sent"]

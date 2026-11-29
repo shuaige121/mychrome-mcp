@@ -11,7 +11,8 @@ process.env.CHROME_BRIDGE_ROUTINE_RECORDING = '0';
 // Production can discover the caller's live host from these inherited values.
 // Protocol tests supply an explicit fake source instead of joining this session.
 for (const name of ['CODEX_THREAD_ID', 'MYCHROME_VISIBLE_THREAD_ID', 'MYCHROME_VISIBLE_SOCKET',
-  'CHROME_BRIDGE_INPUT_MODE', 'CHROME_BRIDGE_INPUT_SPEED']) {
+  'CHROME_BRIDGE_INPUT_MODE', 'CHROME_BRIDGE_INPUT_SPEED', 'CHROME_BRIDGE_INPUT_LANE', 'CHROME_BRIDGE_HEADLESS', 'CHROME_BRIDGE_HEADLESS_BIN',
+  'CHROME_BRIDGE_HEADLESS_IDLE_MS', 'CHROME_BRIDGE_HEADLESS_MAX_TABS']) {
   delete process.env[name];
 }
 // The Claude Code session running the tests passes its identity down (CLAUDE_CODE_SESSION_ID, CLAUDECODE, the kitty

@@ -924,6 +924,9 @@ struct ConversationCenter: View {
                     }
                 }.padding(16).background(Color.orange.opacity(0.08))
             }
+            if model.handoffs.contains(where: { $0.pid == server.id }) {
+                HandoffRows(model: model, pid: server.id).padding(16).background(Color.orange.opacity(0.08))   // CONT7-PANEL: Continue
+            }
             ScrollViewReader { scroll in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
@@ -1129,9 +1132,11 @@ struct PreviousAnswers: View {
 }
 
 /// A clickable, non-activating prompt. It never switches apps until the user chooses an action.
+/// CONT7-PANEL: a session with a pending hand-off shows its rows here with 「继续 / Continue」 (room for two).
 final class HandoffToast: NSPanel {
     init(model: Model, task: AgentTask, open: @escaping () -> Void) {
-        super.init(contentRect: NSRect(x: 0, y: 0, width: 370, height: 150), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let height = HandoffToastView.height(rows: model.handoffs.filter { $0.pid == task.id }.count)
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 370, height: height), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         level = .floating
         isFloatingPanel = true
         becomesKeyOnlyIfNeeded = true
@@ -1141,18 +1146,21 @@ final class HandoffToast: NSPanel {
         backgroundColor = .clear
         isOpaque = false
         hasShadow = true
-        contentView = NSHostingView(rootView: HandoffToastView(model: model, task: task, open: open, dismiss: { [weak self] in self?.orderOut(nil) }))
+        contentView = NSHostingView(rootView: HandoffToastView(model: model, task: task, height: height, open: open, dismiss: { [weak self] in self?.orderOut(nil) }))
         if let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }) ?? NSScreen.main {
-            setFrameOrigin(NSPoint(x: screen.visibleFrame.maxX - 390, y: screen.visibleFrame.maxY - 180))
+            setFrameOrigin(NSPoint(x: screen.visibleFrame.maxX - 390, y: screen.visibleFrame.maxY - 30 - height))
         }
     }
 }
 struct HandoffToastView: View {
     @ObservedObject var model: Model
     let task: AgentTask
+    var height: CGFloat = 150
     let open: () -> Void
     let dismiss: () -> Void
+    static func height(rows: Int) -> CGFloat { 150 + CGFloat(min(rows, 2)) * 58 }
     var body: some View {
+        let handedOff = model.handoffs.contains { $0.pid == task.id }
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
@@ -1161,9 +1169,11 @@ struct HandoffToastView: View {
                 Button(action: dismiss) { Image(systemName: "xmark") }.buttonStyle(.plain).accessibilityLabel(L("稍后处理", "Later"))
             }
             Button(action: open) {
-                Text(model.gotoNotes[task.id] ?? task.alert ?? task.task).font(.system(size: 13)).lineLimit(2)
+                Text(model.gotoNotes[task.id] ?? task.alert ?? (handedOff ? L("页面交给你了，处理完后点「继续」。", "The page is yours; click Continue when you are done.") : task.task))
+                    .font(.system(size: 13)).lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(.plain)
+            if handedOff { HandoffRows(model: model, pid: task.id, compact: true, limit: 2) }
             HStack {
                 Button(L("查看会话", "View session"), action: open)
                 Spacer()
@@ -1172,7 +1182,7 @@ struct HandoffToastView: View {
                         .disabled(model.gotoPending[task.id] != nil)
                 }
             }
-        }.padding(16).frame(width: 370, height: 150).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+        }.padding(16).frame(width: 370, height: height).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
     }
 }
 
@@ -1188,6 +1198,7 @@ enum ConversationSnapshot {
         }
         model.tasks = [AgentTask(id: 101, who: L("Codex · 模考体验", "Codex · mock test"), task: L("完成一套阅读试卷", "Complete a reading test"), stepName: "", current: nil, total: nil, color: 0, etaMs: nil, etaAt: nil,
             alert: L("需要你登录练习网站。登录完成后，我会继续作答。", "Please sign in to the practice site. Once you are signed in, I will continue answering."), alertTab: 10)]
+        if CommandLine.arguments.contains("--handoff") { HandoffDemo.gui(model) }   // CONT7-PANEL: the hand-off row
         model.selectedConversation = 101
         model.loadedConversationKey = conversationKey(model.servers[0])
         model.conversation = ConversationState(["threadId": "demo-exam", "status": "connected", "canSend": true, "threadStatus": "active",

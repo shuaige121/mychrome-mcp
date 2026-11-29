@@ -110,12 +110,12 @@ await check('held-note: the held-input notification in both languages, through t
   assert.equal(sent[0], 'agent 操作期间拦下了你的 2 次点击/滚动，没有送到任何程序，需要的话请重新输入。');
 });
 
-await check('refusal-note: NOTICE1\'s notification in both languages; the Chinese wording is unchanged', async () => {
+await check('refusal-note: NOTICE1\'s notification in both languages (TRIM1 wording)', async () => {
   const base = { reason: 'other_app_front', front: 'Terminal', delivery: 'not_sent', apple: true };
   assert.equal(idx.refusalNoticeText(base, false),
-    'agent 想操作 Chrome 但没能完成：MyChrome 已尝试切到 Chrome，最前面仍是「Terminal」。没有发送任何点击或按键。如果还是切不过去，请点一下 Chrome 窗口。');
+    'agent 没能操作 Chrome：最前面仍是「Terminal」（已尝试切换）。没有发送任何点击或按键。仍切不过去，请点一下 Chrome 窗口。');
   assert.equal(idx.refusalNoticeText(base, true),
-    'The AI tried to use Chrome but could not: MyChrome tried to switch to Chrome, but “Terminal” is still in front. No click or key was sent. If it still does not switch, click the Chrome window once.');
+    'The AI could not use Chrome: “Terminal” is still in front (MyChrome tried to switch). No click or key was sent. If it still does not switch, click the Chrome window once.');
   for (const reason of ['other_app_front', 'covered', 'not_key', 'tab_not_current', 'unknown', 'page_focus', 'nonsense']) {
     for (const delivery of ['not_sent', 'sent', 'unknown', undefined]) {
       for (const apple of [true, false]) {
@@ -123,13 +123,13 @@ await check('refusal-note: NOTICE1\'s notification in both languages; the Chines
         assert.equal(CJK.test(en), false, `${reason}/${delivery}: ${en}`);
         assert.equal(/No click or key was sent/.test(en), delivery === 'not_sent', `${reason}/${delivery}: ${en}`);
         assert.equal(/click the Chrome window/.test(en), reason === 'other_app_front' && apple, `${reason}/${apple}: ${en}`);
-        assert.match(idx.refusalNoticeText({ reason, front: 'Terminal', delivery, apple }, false), /^agent 想操作 Chrome/);
+        assert.match(idx.refusalNoticeText({ reason, front: 'Terminal', delivery, apple }, false), /^agent 没能操作 Chrome/);
       }
     }
   }
   // the default follows the UI language
   process.env.CHROME_BRIDGE_UI_LANG = 'en';
-  try { assert.match(idx.refusalNoticeText(base), /^The AI tried to use Chrome/); } finally { delete process.env.CHROME_BRIDGE_UI_LANG; }
+  try { assert.match(idx.refusalNoticeText(base), /^The AI could not use Chrome/); } finally { delete process.env.CHROME_BRIDGE_UI_LANG; }
 });
 
 await check('popup-note: an executed Chrome popup action is stated next to the requested input\'s own delivery', async () => {

@@ -77,6 +77,10 @@ enum ChromeNative { ${productionFunction('promptText').replace('func promptText(
 // PERM1: the permission-prompt exclusion is exercised by test/perm-prompt.test.mjs; inert here.
 func axIsChromePermissionPrompt(_ w: AXUIElement, pid: pid_t) -> Bool { false }
 ${['axIsWindowSharingIndicator', 'axIsInputSourceIndicator', 'axIsChromeTranslationBubble', 'axPageDialog', 'axRetryPause'].map(productionFunction).join('\n')}
+// DIALOGDIAG1: native_dialog_final's look at its candidate is exercised by test/dialogdiag1.test.mjs; inert here.
+func axDialogCandidateLook(_ w: AXUIElement, into c: inout DialogFailure.Candidate, sheet: Bool, until scanDeadline: Date) {}
+// TOOLTIP1: the passive-window exclusion is exercised by test/tooltip1.test.mjs and test/tooltip2.test.mjs; inert here.
+func axIsPassiveChromeWindow(_ w: AXUIElement, subrole: String, until scanDeadline: Date, failing why: inout DialogFailure.Candidate.PassiveFail?) -> Bool { false }
 var result: [String: Any] = ["excluded": wins.isEmpty ? false : axIsInputSourceIndicator(wins[0], pid: 7)]
 do {
     if let dialog = try axPageDialog(pid: 7) {

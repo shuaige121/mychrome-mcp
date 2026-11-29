@@ -203,7 +203,7 @@ export const TAKEOVER_WHY = {
 };
 
 /**
- * How sure the takeover is: 'helped' (the agent handed it to the user: wait for explicit continuation, then read it),
+ * How sure the takeover is: 'helped' (the agent handed it to the user: wait for the user's Continue, then read it),
  * 'check' (could also be a slow navigation or a bumped mouse: read it first), 'leave' (dragged away,
  * the user looking at it: do not operate it).
  */
@@ -212,15 +212,30 @@ export function takeoverKind(e) {
   return e.why === 'url_changed' || e.why === 'user_interrupted' ? 'check' : 'leave';
 }
 
-/** One-line next step for a tab of mine that is not ready (null: nothing to do). */
-export function nextAction(e) {
+/**
+ * TEXT7 r2 (Codex A2): where a tab's hand-off stands — 'pending' (its Continue is outstanding), 'read_needed' (continued,
+ * the read_page still due), 'ready' (continued and read), null (no hand-off any more). src/index.js installs the real one;
+ * unknown counts as 'pending' (the stricter words).
+ */
+let handoffPhase = () => 'pending';
+export function setHandoffPhase(fn) { handoffPhase = typeof fn === 'function' ? fn : () => 'pending'; }
+function phaseOf(tabId) {
+  try { const p = handoffPhase(tabId); return ['pending', 'read_needed', 'ready', null].includes(p) ? p : 'pending'; } catch { return 'pending'; }
+}
+
+/** One-line next step for a tab of mine that is not ready (null: nothing to do). `phase`: its hand-off (phaseOf). */
+export function nextAction(e, phase = phaseOf(e.tabId)) {
   switch (e.state) {
     case 'uncertain': return `加载归属观察不完整：先 read_page(tab=${e.tabId}) 核对当前页面，在这个标签继续已授权任务；不会自动关闭`;
     case 'stale': return `网址在你上次 read_page 之后变了，编号已失效：先 read_page(tab=${e.tabId})`;
     case 'taken_over': {
       const why = TAKEOVER_WHY[e.why] || '原因不明';
       const k = takeoverKind(e);
-      if (k === 'helped') return `用户按你的请求（wait_for_user）处理过它，这不代表收到继续授权：若用户尚未在本次交接后于原对话明确说“继续”，先等待；收到后先 read_page(tab=${e.tabId}) 核对同一页面，再恢复原任务；它不会再被自动关闭`;
+      if (k === 'helped') {
+        if (phase === 'pending') return `用户按你的请求（wait_for_user）处理过它，这不代表收到继续授权：要等用户在 MyChrome 点「继续」（或在对话框里选继续），再 read_page(tab=${e.tabId}) 核对同一页面，之后才能输入；它不会再被自动关闭`;
+        if (phase === 'read_needed') return `用户按你的请求（wait_for_user）处理过它，已确认继续：完整成功地 read_page(tab=${e.tabId}) 一次后才能输入；它不会再被自动关闭`;
+        return `用户按你的请求（wait_for_user）处理过它，${phase === 'ready' ? '已确认继续，也已核对过页面' : '这次交接已结束'}；它不会再被自动关闭`;
+      }
       if (k === 'check') return `可能被用户动过（${why}）：先 read_page(tab=${e.tabId}) 看现在的页面；确认用户已交回后在这个标签继续，未确认时先问用户。不要另开标签替代；它不会再被自动关闭`;
       return `可能已被用户接手（${why}）：先不要点击、输入或关闭；可 read_page 查看现状。用户明确交回后在原标签继续，不要另开标签替代`;
     }
@@ -255,7 +270,8 @@ export function mineSection(entries, { pid = null } = {}) {
   for (const e of entries) {
     const from = e.from != null ? `（tab=${e.from} 点击弹出）` : '';
     const where = TERMINAL.has(e.state) ? '' : `  ${clip(e.title, 60) || '(无标题)'}｜${clip(e.url, 100)}`;
-    out.push(`  tab=${e.tabId} ${e.state}${where}${from}`);
+    // HEADLESS2: a tab of MyChrome's own headless browser (not in the user's Chrome; design §3.3).
+    out.push(`  tab=${e.tabId} ${e.state}${e.tier === 'headless' ? '·后台无头' : ''}${where}${from}`);
     const next = nextAction(e);
     if (next) out.push(`      → ${next}`);
   }
@@ -263,11 +279,12 @@ export function mineSection(entries, { pid = null } = {}) {
 }
 
 /** One tab in a footer or a recovery line, at most `width` characters. */
-export function shortItem(e, width = 80) {
-  const TK = { helped: '·用户处理过，等继续后读页', check: '·先 read_page 确认', leave: '·别再操作' };
+export function shortItem(e, width = 80, phase = phaseOf(e.tabId)) {
+  const TK = { helped: phase === 'pending' ? '·用户处理过，等继续后读页' : phase === 'read_needed' ? '·用户已确认继续，先读页' : '·用户处理过',
+    check: '·先 read_page 确认', leave: '·别再操作' };
   const note = e.state === 'stale' ? '·先 read_page' : e.state === 'uncertain' ? '·原标签继续，保护关闭' : e.state === 'taken_over' ? TK[takeoverKind(e)] : e.state === 'gone' ? '·已不在' : '';
   const from = e.from != null && e.state === 'ready' ? `（tab=${e.from} 点出）` : '';
-  const head = `tab=${e.tabId} ${e.state}${note}${from}`;
+  const head = `tab=${e.tabId} ${e.state}${e.tier === 'headless' && !TERMINAL.has(e.state) ? '·后台无头' : ''}${note}${from}`;
   if (TERMINAL.has(e.state)) return head;
   const name = clip(e.title, 28) || hostOf(e.url);
   return clip(`${head}「${name}」`, width);

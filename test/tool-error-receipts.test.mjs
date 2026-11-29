@@ -14,13 +14,14 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { redactText, redactToolResult } from '../src/privacy.js';
 import { productErrorFact, workerFailureFact, rpcFailureFact, readTerminalReceipt, terminalBinding } from './harness-terminal.mjs';
+import * as RECEIPT from '../src/receipt.js';   // TRIM1: the refusal renderer persist / callToolInner call
 
 const source = fs.readFileSync(new URL('../src/index.js', import.meta.url), 'utf8');
 const bridge = fs.readFileSync(new URL('../src/bridge.js', import.meta.url), 'utf8');
 function actualFunction(name, script = source) {
   const start = script.search(new RegExp(`(?:async )?function ${name}\\(`));
   assert.ok(start >= 0, name);
-  return (name === 'callToolInner' ? 'function noticeTerminalRefusal() {}\n' : '') +  script.slice(start, script.indexOf('\n}', start) + 2);
+  return (name === 'callToolInner' ? 'function noticeTerminalRefusal() {}\nasync function withCurrentPage(_name, args) { return args; }\n' : '') +  script.slice(start, script.indexOf('\n}', start) + 2);
 }
 // Root-reviewed selection, pinned independently from both implementation Sets.
 // Vocabulary SHA-256: 639e1ad693165c37eb07f92f5f7e803b0c926cc1900790cdacc2c040ea1cd6dc.
@@ -147,14 +148,14 @@ test('outer throw keeps first captured facts, then direct error, then nested rep
   }
 });
 
-test('success and routines keep their existing shapes, and an ordinary result is not mutated', async () => {
+test('success and site_flow (CATALOG1, in routines\' place) keep their existing shapes, and an ordinary result is not mutated', async () => {
   const image = { type: 'image', data: 'synthetic-image', mimeType: 'image/png' };
   const result = { content: [image, { type: 'text', text: 'Success' }], structuredContent: { result: { status: 'ready' } } };
   let next = result;
   const h = wrapper(state => { Object.assign(state, facts('not_sent')); return next; });
   const success = await h.invoke(); assert.deepEqual(normalize(success), result); assert.strictEqual(success.content[0], image);
-  next = { isError: true, content: [{ type: 'text', text: 'Routine error' }], structuredContent: { error: { code: 'cancelled' } } };
-  assert.deepEqual(normalize(await h.invoke('routines')), next);
+  next = { isError: true, content: [{ type: 'text', text: 'Flow stopped' }], structuredContent: { result: { status: 'stopped', code: 'site_blocked', results: { rows_extracted: 3 } } } };
+  assert.deepEqual(normalize(await h.invoke('site_flow')), next);
   next = failure(); await h.invoke(); assert.equal(Object.hasOwn(next, 'structuredContent'), false);
 });
 
@@ -226,7 +227,7 @@ async function upstreamError(pageCode, mutate = code => code) {
       stage: 'synthetic_private_stage_abc', message: 'Safe synthetic failure' }) }; },
     pauseGate: async () => {}, noteOutcome: () => {}, PLAN: null, RoutineError: class extends Error {},
     HANDOFFS: new Map(), BLOCKS: new Map(), writeTaskState: () => {},
-    goneTabNote: () => '', setupHint: () => '', readRequest: () => ({ full: true }),
+    goneTabNote: () => '', setupHint: () => '', RECEIPT, readRequest: () => ({ full: true }),
     // read_page's gate runs through the actual siteGate: one dialog check and one combined eval; after a
     // failure of that eval, the site check on its own and then the read eval, each after a dialog check.
     B: { pageDialog: async () => { effects.push('pageDialog'); return { open: false }; },
@@ -357,7 +358,7 @@ function actualCatchWrapper(handler, { tail = async () => '', twice = false, mut
   const CALL = new AsyncLocalStorage(), stores = [];
   const context = vm.createContext({ CALL, redactText, redactToolResult, PLAN: null,
     RoutineError: class extends Error {}, BridgeError: class extends Error {}, pauseGate: async () => {},
-    noteOutcome: () => {}, goneTabNote: () => '', setupHint: () => '',
+    noteOutcome: () => {}, goneTabNote: () => '', setupHint: () => '', RECEIPT,
     openTabTool: async args => { stores.push(CALL.getStore()); return handler(CALL.getStore(), args); }, tail });
   vm.runInContext([actualFunction('callToolInner'), actualFunction('progressFor'), mutate(actualFunction('callTool')),
     `globalThis.callToolRun = async req => { ${twice ? "await callToolInner('open_tab', {which:'earlier'}, {}, tail);" : ''}
@@ -865,7 +866,7 @@ function nativeReadTransport(reply, mutate = code => code) {
   const bridgeError = bridge.slice(at, bridge.indexOf('\n}', at) + 2);
   let nativeCalls = 0;
   const context = vm.createContext({ CALL: new AsyncLocalStorage(), PLAN: null, RoutineError: class extends Error {},
-    pauseGate: async () => {}, noteOutcome: () => {}, goneTabNote: () => '', setupHint: () => '', redactText, redactToolResult,
+    pauseGate: async () => {}, noteOutcome: () => {}, goneTabNote: () => '', setupHint: () => '', RECEIPT, redactText, redactToolResult,
     SESSION_ERRORS: { native_read_unknown: 'Safe synthetic read failure', native_read_timeout: 'Safe synthetic read failure' },
     native: async () => { nativeCalls++; return reply; } });
   vm.runInContext([bridgeError, actualFunction('sessionErrorBase', bridge), actualFunction('sessionError', bridge),
@@ -879,7 +880,7 @@ function driverReadTransport(reply, mutate = code => code) {
   const bridgeError = bridge.slice(at, bridge.indexOf('\n}', at) + 2);
   let calls = 0;
   const context = vm.createContext({ CALL: new AsyncLocalStorage(), PLAN: null, RoutineError: class extends Error {},
-    pauseGate: async () => {}, noteOutcome: () => {}, goneTabNote: () => '', setupHint: () => '', redactText, redactToolResult,
+    pauseGate: async () => {}, noteOutcome: () => {}, goneTabNote: () => '', setupHint: () => '', RECEIPT, redactText, redactToolResult,
     WARM_ON: false, CHROMECTL: '/inert/chromectl', humanMessage: () => 'Safe synthetic read failure',
     process: { env: {}, stderr: { write() { throw Error('Unexpected trace output'); } } },
     execFileP: async (binary, argv, options) => {

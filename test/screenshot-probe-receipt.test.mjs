@@ -170,6 +170,7 @@ async function screenshot(fixture, args = { tab: 7 }) {
   setFixture(fixture);
   idx.__resetLedgerForTests();
   idx.__stuckForTests().n = 0;
+  idx.__repeatBreakerForTests().clear();   // BREAKER1: each case is a fresh first call, not a repeat
   captureReached = false;
   const r = await idx.callTool({ params: { name: 'screenshot', arguments: args } }, {});
   assert.equal(captureReached, false, 'a stopped probe must not reach the capture');

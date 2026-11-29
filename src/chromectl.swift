@@ -23,6 +23,8 @@
 //   chromectl profiles                   Chrome's profiles and their Apple-Events JS setting (files
 //                                        only; Chrome need not be running)
 //   chromectl axwindows <pid>            any app's AX windows and their CG window numbers (reads only)
+//   chromectl windowprofiles --pid <pid> each window's Chrome profile from the end of its AX title (reads only;
+//                                        no title leaves the helper)
 //   chromectl axinput <pid> --window <cgWindow> [--point x y | --focus]
 //                                        read-only native input/menu/date probe; no Apple Events
 //
@@ -80,6 +82,71 @@ func profilesReport() -> [String: Any] {
         outP.append(["dir": k, "name": info["name"] ?? "", "user": info["user_name"] ?? "", "appleEventsJS": js])
     }
     return ["ok": true, "lastUsed": prof["last_used"] ?? NSNull(), "default": targetProfile() ?? NSNull(), "profiles": outP]
+}
+
+/// `chromectl windowprofiles --pid <pid>` (PROF9): which Chrome profile each window of that Chrome belongs to. While several
+/// profiles exist Chrome ends every window's AX title with "Google Chrome - <profile name>"; with one, "… - Google Chrome".
+/// The title is compared here with the names in Local State and never leaves this process: the reply holds, per AX window
+/// with a CG number, the directories of the profiles whose name ends its title (`dirs`) and whether it ends with no
+/// profile name (`plain`), plus the profiles (dir, name, account) of the same Local State read. Which match counts
+/// (unique, longest, one profile) is the caller's decision (index.js windowProfileMap). Reads only; the pid must be a
+/// running Google Chrome, checked before anything is read. Tests only: MYCHROME_WINDOWPROFILES_TEST_AX names a JSON file
+/// [{"num", "title"}] standing in for the AX read (then nothing is read from Chrome or the screen); CHROME_BRIDGE_CHROME_DIR
+/// the Local State folder.
+enum WindowProfiles {
+    static let product = "Google Chrome"
+    static let maxWindows = 64
+    static let maxProfiles = 256
+    /// The profiles whose (non-empty) name ends `title` right after "Google Chrome - " (the whole title, or after " - "),
+    /// and whether `title` ends with "Google Chrome" itself. Exact comparison (Swift's canonical equivalence).
+    static func match(_ title: String, _ profiles: [(dir: String, name: String, user: String)]) -> (dirs: [String], plain: Bool) {
+        let dirs = profiles.filter { p in
+            guard !p.name.isEmpty else { return false }
+            let tail = product + " - " + p.name
+            return title == tail || title.hasSuffix(" - " + tail)
+        }.map { $0.dir }
+        return (dirs, title == product || title.hasSuffix(" - " + product))
+    }
+    /// Local State's profiles (directory, display name, account), or nil when it cannot be read.
+    static func localState() -> [(dir: String, name: String, user: String)]? {
+        guard let data = FileManager.default.contents(atPath: chromeDataDir() + "/Local State"),
+              let ls = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let prof = ls["profile"] as? [String: Any], let cache = prof["info_cache"] as? [String: Any] else { return nil }
+        return cache.sorted(by: { $0.key < $1.key }).map { k, v in
+            let info = v as? [String: Any] ?? [:]
+            return (k, info["name"] as? String ?? "", info["user_name"] as? String ?? "")
+        }
+    }
+    /// Each AX window of the pid that has a CG number, with its title (the test file instead when it is named).
+    static func windows(pid: pid_t) -> [(num: Int, title: String)]? {
+        if let path = ProcessInfo.processInfo.environment["MYCHROME_WINDOWPROFILES_TEST_AX"], !path.isEmpty {
+            guard let data = FileManager.default.contents(atPath: path),
+                  let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
+            return rows.compactMap { r in (r["num"] as? Int).map { ($0, r["title"] as? String ?? "") } }
+        }
+        return axWindowTable(pid: pid).map { ($0.num, $0.title) }
+    }
+}
+/// `--pid` (not a bare pid): a chromectl without this command binds its Chrome discovery to that pid, never another Chrome.
+func windowProfilesCommand(_ args: [String]) -> Never {
+    guard args.count == 3, args[1] == "--pid", let pid = pid_t(args[2]), pid > 0 else { fail("usage", "windowprofiles --pid <pid> (cold only)") }
+    let testRows = !(ProcessInfo.processInfo.environment["MYCHROME_WINDOWPROFILES_TEST_AX"] ?? "").isEmpty
+    if !testRows {
+        do { _ = try nativeChromeIdentity(pid: pid) } catch { fail("wrong_app", "The pid is not a verified running Google Chrome process; nothing was read.") }
+        guard AXIsProcessTrusted() else { fail("no_accessibility", "Accessibility permission is required to read the window profiles.") }
+    }
+    guard let rows = WindowProfiles.windows(pid: pid), rows.count <= WindowProfiles.maxWindows else {
+        fail("window_profiles_unknown", "The windows could not be read.")
+    }
+    guard let profiles = WindowProfiles.localState(), profiles.count <= WindowProfiles.maxProfiles else {
+        fail("no_local_state", "读不到 Chrome 的 Local State")
+    }
+    emit(["ok": true,
+          "profiles": profiles.map { ["dir": $0.dir, "name": $0.name, "user": $0.user] },
+          "windows": rows.map { r -> [String: Any] in
+              let m = WindowProfiles.match(r.title, profiles)
+              return ["cgWindow": r.num, "dirs": m.dirs, "plain": m.plain]
+          }])
 }
 
 // MARK: - choosing the Chrome process
@@ -293,6 +360,64 @@ if warmRead, let bound = preWarmed?.pick.0 {
 }
 // Files only: works while Chrome is closed too (`mychrome-mcp doctor` reads it before Chrome is open).
 if cmd == "profiles" { emit(profilesReport()) }
+// sysdialog (SYSDLG7): is a macOS system prompt on screen? While SecurityAgent showed an authorization dialog (field
+// 2026-11-08: layer 1000, loginwindow holding secure input) the Accessibility API reported 0 windows for every app, so
+// every dialog probe ended unknown. One CGWindowList read of the on-screen windows (no Chrome, no Apple Event, no AX);
+// of each window only its owner's process name, its layer and its on-screen flag are read, never a title (no
+// screen-recording permission). Finite reply: {ok, systemDialog: true, owner} (an allowlisted owner's window on screen
+// above the normal window layer), {ok, systemDialog: false}; anything uncertain is {ok: false, error:
+// "system_dialog_unknown", reason}, never "no dialog". Tests run this same command with the window server replaced
+// (SystemDialogProbe.windowList); nothing is read from the screen then.
+/// `chromectl sysdialog` (SYSDLG7): the window-list read and the decision on its rows. Reads only each row's owner name,
+/// layer and on-screen flag. A row of an allowlisted owner whose layer or flag is not of its type makes the answer unknown.
+enum SystemDialogProbe {
+    /// macOS system-prompt owners: authorization/password (SecurityAgent), Touch ID / password (coreautha), the
+    /// Accessibility access warning (universalAccessAuthWarn). Extend only with field evidence.
+    static let owners = ["SecurityAgent", "coreautha", "universalAccessAuthWarn"]
+    static let maxRows = 4096
+    static let deadline = 0.25
+    static func integer(_ value: Any?) -> Int? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) == CFNumberGetTypeID(), CFNumberIsFloatType(n) == false else { return nil }
+        return n.intValue
+    }
+    static func boolean(_ value: Any?) -> Bool? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+        return n.boolValue
+    }
+    /// The window-list read: CGWindowListCopyWindowInfo. Tests only (r2 A4): MYCHROME_SYSDIALOG_TEST_ROWS names a JSON file
+    /// {"rows": [...], "delayMs": n} that stands in for the window server in this same call, answering only the production
+    /// arguments (on-screen windows, no relative window); then nothing is read from the screen.
+    static func windowList(_ option: CGWindowListOption, _ relativeTo: CGWindowID) -> [[String: Any]]? {
+        if let path = ProcessInfo.processInfo.environment["MYCHROME_SYSDIALOG_TEST_ROWS"], !path.isEmpty {
+            guard option == [.optionOnScreenOnly], relativeTo == kCGNullWindowID, let data = FileManager.default.contents(atPath: path),
+                  let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+            if let ms = j["delayMs"] as? Double, ms > 0, ms < 60_000 { Thread.sleep(forTimeInterval: ms / 1000) }
+            return j["rows"] as? [[String: Any]]
+        }
+        return CGWindowListCopyWindowInfo(option, relativeTo) as? [[String: Any]]
+    }
+    static func decide(_ rows: [[String: Any]]?, elapsed: Double) -> [String: Any] {
+        func unknown(_ reason: String) -> [String: Any] { ["ok": false, "error": "system_dialog_unknown", "reason": reason] }
+        guard let rows else { return unknown("window_list_unavailable") }
+        guard rows.count <= maxRows else { return unknown("too_many_windows") }
+        guard elapsed.isFinite, elapsed >= 0, elapsed <= deadline else { return unknown("deadline") }
+        var uncertain = false
+        for row in rows {
+            guard let name = row[kCGWindowOwnerName as String] as? String, let owner = owners.first(where: { $0 == name }) else { continue }
+            guard let layer = integer(row[kCGWindowLayer as String]), let onScreen = boolean(row[kCGWindowIsOnscreen as String]) else {
+                uncertain = true; continue
+            }
+            if onScreen && layer > 0 { return ["ok": true, "systemDialog": true, "owner": owner] }
+        }
+        return uncertain ? unknown("row_shape") : ["ok": true, "systemDialog": false]
+    }
+}
+if cmd == "sysdialog" {
+    guard !warm, cmdArgs.count == 1 else { fail("usage", "sysdialog (cold only)") }
+    let started = Date()
+    let rows = SystemDialogProbe.windowList([.optionOnScreenOnly], kCGNullWindowID)
+    emit(SystemDialogProbe.decide(rows, elapsed: Date().timeIntervalSince(started)))
+}
 // windowmatch: matchWindows on a JSON description read from stdin (tests; nothing is read from
 // Chrome or the screen): {"chrome":[{id,rect:[x,y,w,h],minimized,index,title,title2 (2nd read)}],
 // "cg":[{num,rect,onScreen}], "onOrder":[{num,rect}], "ax":[{num,title,minimized,rect}]}
@@ -335,6 +460,12 @@ if cmd == "axwindows" {
                 "cgFrameMatches": (cr != nil && w.rect != nil) ? sameRect(cr!, w.rect!) : NSNull()]
     }
     emit(["ok": true, "pid": Int(pid), "windows": rows])
+}
+// windowprofiles --pid <pid> (PROF9): each window's Chrome profile from the end of its AX title (windowProfilesCommand). It reads
+// the pid it is given, so it runs before Chrome discovery and any Apple Event; cold only.
+if cmd == "windowprofiles" {
+    guard !warm else { fail("usage", "windowprofiles --pid <pid> (cold only)") }
+    windowProfilesCommand(cmdArgs)
 }
 // axcontent/axinput inspect the Chrome pid they are given, so they run before Chrome discovery
 // and any Apple Event (discovery's choice was never used). Each still verifies that the pid is a
@@ -800,11 +931,21 @@ func nativeDialogCommand(_ args: [String]) -> Never {
         let inspect = { try inspectBoundDialog(pid: pid, target: target) }
         guard button == nil else { throw DialogFailure(code: "native_session_required", stage: "dialog_identity") }
         guard text == nil else { throw DialogFailure(code: "dialog_identity_required", stage: "dialog_identity") }
-        guard let d = try inspect() else { emit(["ok": true, "known": true, "open": false, "inputDelivery": "not_sent", "stage": "dialog_inspect"]) }
+        // BLOCKER1: Chrome's UI language, read only if a rule needs it (DialogFailure.Blocker.languageVerified).
+        DialogFailure.Blocker.language = { ChromeNative.chromeUILanguageNow() }
+        // BLOCKER1 stage 2: only Chrome's own windows (one unbound candidate, or several): no page dialog, and which kinds.
+        let found: ChromeNative.PageDialog?
+        do { found = try inspect() }
+        catch let e as DialogFailure where e.passWindows != nil { emit(ChromeNative.chromeWindowsReply(e.passWindows ?? [])) }
+        // FIELDFIX1: with the closed facts of a window the scan let by as an unreadable strip (noDialogReply).
+        guard let d = found else { emit(ChromeNative.noDialogReply(["ok": true, "known": true, "open": false, "inputDelivery": "not_sent", "stage": "dialog_inspect"])) }
+        if let words = d.passWindows { emit(ChromeNative.chromeWindowsReply(words)) }
         guard let identity = d.identity else { throw DialogFailure(code: "dialog_probe_unknown", stage: "dialog_binding") }
         // PERM1 r1 A4: a positively identified page dialog (D's domain) vs an unclassified browser surface; r1 A1: attached.
+        // BLOCKER1: and what it is (Candidate.boundBlocker: page_js_dialog | chrome_web_popup | chrome_bubble).
         let surface = ChromeNative.Probe().pageDialogSurface(d, pid: pid)
         emit(["ok": true, "known": true, "open": true, "surface": surface.surface, "attached": surface.attached,
+              "blocker": (d.candidate?.boundBlocker(js: surface.surface == "js_dialog") ?? (surface.surface == "js_dialog" ? .page_js_dialog : .probe_unknown)).rawValue,
               "title": d.title, "texts": d.texts, "buttons": d.buttons.map { $0.0 },
               "hasField": d.hasField, "identity": identity.json, "complete": d.templateComplete, "origin": d.origin as Any? ?? NSNull(),
               "originEvidence": d.origin == nil ? "unverified" : "native_current_snapshot", "inputDelivery": "not_sent", "stage": "dialog_inspect"])

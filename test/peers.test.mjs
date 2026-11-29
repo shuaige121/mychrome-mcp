@@ -1,12 +1,18 @@
 /* src/peers.js: which browser tools the user already has, read from local files only; and the routing instructions
  * built from them (MyChrome last, except the user's visible page or own Chrome: MyChrome first, ROUTE1). A fake home
  * directory per case. Groups are tagged [new] (ROUTE1: fail with src/peers.js at 3acd761) or [kept]; a failed group
- * prints `FAIL  [tag] name`, the rest still run, and the exit code is 1. */
+ * prints `FAIL  [tag] name`, the rest still run, and the exit code is 1.
+ * ROUTE9 (contracts-batch9.md): the numbered ladder became code (site_route, src/site-route.js; test/site-route.test.mjs);
+ * the text keeps one routing sentence and names what each `use` is with the detected tools. The groups below check the
+ * same facts on that text: the visible-page clause first, what was detected and that it is not verified connected. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { detectPeers, routingInstructions, CLAUDE_IN_CHROME_ID, CHATGPT_EXTENSION_ID } from '../src/peers.js';
+/** TIER1 (owner 2026-11-29): the one routing line, verbatim, in the place of ROUTE9's site_route sentence, its preamble and
+ * the `use` line (the agent opens every page with open_tab; MyChrome picks the tier: test/tier1.test.mjs). */
+const OPEN_TAB_SENTENCE = 'Open web pages with open_tab; MyChrome picks headless, a loaded tab or full takeover by itself.';
 
 let passed = 0, failed = 0;
 const run = (tag, name, fn) => {
@@ -27,11 +33,11 @@ t('nothing installed: no tool claimed, the routing still puts MyChrome last and 
   assert.deepEqual(p, { playwrightMcp: [], playwrightExtension: false, devtoolsMcp: [], playwrightLib: false, claudeInChrome: false, codexExtension: false });
   const r = routingInstructions(p);
   assert.doesNotMatch(r, /installed here|configured in/);
-  assert.match(r, /It is the fallback, not the first choice/);
-  assert.match(r, /2\. JavaScript page that needs no login → Playwright headless/);
-  assert.match(r, /3\. Otherwise → MyChrome: the site blocks automation/);
+  // TIER1: ROUTE9's routing lines ("Which tool a site gets…", the site_route sentence, the `use` line naming Playwright
+  // headless, the "blocked" report) became the one open_tab line.
+  assert.ok(r.includes(OPEN_TAB_SENTENCE), r);
+  assert.doesNotMatch(r, /site_route|headless → |if you do not have that tool in this session/);
   assert.match(r, /Never solve it or switch tools to get around it/);
-  assert.match(r, /that you actually have in this session/);
 });
 
 t('Playwright MCP in Claude Code (global or per project) and Codex, DevTools MCP, the Playwright install', () => {
@@ -45,11 +51,11 @@ t('Playwright MCP in Claude Code (global or per project) and Codex, DevTools MCP
   assert.deepEqual(p.devtoolsMcp, ['Claude Code']);
   assert.equal(p.playwrightLib, true);
   const r = routingInstructions(p);
-  assert.match(r, /Playwright MCP \(configured in Claude Code and Codex\)/);
+  assert.doesNotMatch(r, /Playwright MCP \(configured in/);   // TIER1: the agent is not told which headless tool (was matched)
   assert.match(r, /Chrome DevTools MCP \(configured in Claude Code\)/);
 });
 
-t('extensions in any Chrome profile: Claude in Chrome by id, the ChatGPT/Codex extension by id or name; listed as step 3, MyChrome becomes 4', () => {
+t('extensions in any Chrome profile: Claude in Chrome by id, the ChatGPT/Codex extension by id or name; named on the "Also here" line (ROUTE9: was step 3)', () => {
   const h = home();
   ext(h, 'Profile 3', CLAUDE_IN_CHROME_ID, 'Claude');
   ext(h, 'Default', CHATGPT_EXTENSION_ID, 'ChatGPT');
@@ -57,10 +63,12 @@ t('extensions in any Chrome profile: Claude in Chrome by id, the ChatGPT/Codex e
   const p = detectPeers({ home: h, execPath: noExec });
   assert.deepEqual([p.claudeInChrome, p.codexExtension], [true, true]);
   const r = routingInstructions(p);
-  assert.ok(r.includes("3. Needs the user's logged-in browser and an extension is fine → Claude in Chrome or the ChatGPT / Codex Chrome extension " +
-    '(extension files found in a Chrome profile on this Mac; not verified to be connected in this session, and they act in their own browser context, ' +
-    'not necessarily the window in front of the user).'), r);
-  assert.match(r, /4\. Otherwise → MyChrome/);
+  // WORDING1 (batch 15): shorter again for the instruction budget ("the ChatGPT/Codex extension", "not verified connected",
+  // "the user's front window"); the same three facts.
+  assert.ok(r.includes('Also here: Claude in Chrome or the ChatGPT/Codex extension ' +
+    '(extension files on this Mac; not verified connected; they act in their own browser context, ' +
+    'not necessarily the user\'s front window).'), r);
+  assert.doesNotMatch(r, /^\d+\. /m, 'ROUTE9: no numbered route is left');
   // an unrelated extension whose name is a message key resolved from _locales
   const h2 = home();
   put(h2, `Library/Application Support/Google/Chrome/Default/Extensions/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/2.0/manifest.json`, JSON.stringify({ name: '__MSG_n__', default_locale: 'en' }));
@@ -83,8 +91,8 @@ t('Playwright MCP with --extension is listed with the logged-in-browser tools; w
   put(h, '.claude.json', JSON.stringify({ mcpServers: { pw: { command: 'npx', args: ['@playwright/mcp@latest', '--extension'] } } }));
   const p = detectPeers({ home: h, execPath: noExec });
   assert.equal(p.playwrightExtension, true);
-  assert.ok(routingInstructions(p).includes("3. Needs the user's logged-in browser and an extension is fine → Playwright MCP in extension mode " +
-    "(Playwright MCP's --extension in an MCP client config; not verified to be connected in this session,"), routingInstructions(p));
+  assert.ok(routingInstructions(p).includes('Also here: Playwright MCP in extension mode ' +
+    "(--extension in an MCP config; not verified connected;"), routingInstructions(p));   // WORDING1 wording
   const h2 = home();
   put(h2, '.claude.json', JSON.stringify({ mcpServers: { pw: { command: 'npx', args: ['@playwright/mcp@latest', '--headless'] } } }));
   assert.equal(detectPeers({ home: h2, execPath: noExec }).playwrightExtension, false);
@@ -104,9 +112,15 @@ t('broken or odd files never throw: a bad .claude.json, an empty config, an exte
  * text's structure and consistency, not that a model obeys it. */
 const CLAUSE = 'If the user asks you to work on a page they already have open, to collaborate on their visible page, or to use their own Chrome, ' +
   'use MyChrome on that exact tab. This takes precedence over every route below.';
-const BLOCKER = 'If MyChrome cannot act on the page the user needs, keep that page requirement and report the blocker; screenshot + click_at is for an element ' +
-  'with no number, not for a focus refusal, a user stop or a site challenge. Never switch browser tools to get around any of those.';
-const LIMITS = '; not verified to be connected in this session, and they act in their own browser context, not necessarily the window in front of the user).';
+// TRIM2 (batch 6) shortened both sentences; the facts are the same (requirement kept, blocker reported, click_at only for an
+// unnumbered element, no tool switch around a focus refusal / user stop / challenge; not verified connected; own context).
+// WORDING1 (batch 15, owner 2026-11-22): the computer-use clause goes on — a blocking window outside Chrome (a macOS system
+// dialog, another app) is computer use's to screenshot and click, then back to MyChrome; LIMITS drops "in this session".
+const BLOCKER = 'If MyChrome cannot act on the page the user needs, keep that page requirement and report the blocker; screenshot + click_at is only for an element ' +
+  'with no number. Never switch browser tools to get around a focus refusal, a user stop or a site challenge;';
+const COMPUTER_USE = 'computer use cannot click in browsers but may screenshot and click a blocking non-Chrome window (macOS system dialog, ' +
+  'other app), then return to MyChrome.';
+const LIMITS = '; not verified connected; they act in their own browser context, not necessarily the user\'s front window).';
 const FIELDS = [['playwrightMcp', [], ['Claude Code', 'Codex']], ['playwrightExtension', false, true], ['devtoolsMcp', [], ['Cursor']],
   ['playwrightLib', false, true], ['claudeInChrome', false, true], ['codexExtension', false, true]];
 const FIXTURES = Array.from({ length: 1 << FIELDS.length }, (_, n) => {
@@ -115,14 +129,12 @@ const FIXTURES = Array.from({ length: 1 << FIELDS.length }, (_, n) => {
   return { p, name, r: routingInstructions(p) };
 });
 const hasExt = p => p.claudeInChrome || p.codexExtension || p.playwrightExtension;
-/** Each route in the text, with the requests it covers. A request goes to the first covering route in text order
- * ("Route each page to the first tool that fits"); a route missing from the text covers nothing. */
+/** Each route in the text, with the requests it covers. A request goes to the first covering route in text order; a
+ * route missing from the text covers nothing. ROUTE9: every page the user is not watching goes to site_route (code decides
+ * fetch / headless / mychrome there: test/site-route.test.mjs); the clause still comes first. */
 const ROUTES = [
   { find: CLAUSE, to: 'MyChrome, exact tab', covers: q => !!(q.visible || q.ownChrome) },
-  { find: /^1\. Public page or API → WebFetch, curl or the API\./m, to: 'WebFetch / curl / API', covers: q => q.kind === 'public' },
-  { find: /^2\. JavaScript page that needs no login → [^\n]*Playwright/m, to: 'Playwright', covers: q => q.kind === 'js' },
-  { find: /^3\. Needs the user's logged-in browser and an extension is fine → /m, to: 'extension', covers: q => q.kind === 'login' && !!q.extensionFine },
-  { find: /^\d\. Otherwise → MyChrome: /m, to: 'MyChrome', covers: () => true },
+  { find: OPEN_TAB_SENTENCE, to: 'open_tab', covers: () => true },   // TIER1: was the site_route sentence
 ];
 const route = (r, q) => ROUTES.map(x => ({ ...x, at: typeof x.find === 'string' ? r.indexOf(x.find) : r.search(x.find) }))
   .filter(x => x.at >= 0).sort((a, b) => a.at - b.at).find(x => x.covers(q))?.to ?? 'none';
@@ -131,11 +143,11 @@ const SCENARIOS = [
   ['visible page, JavaScript only', { visible: true, kind: 'js' }, () => 'MyChrome, exact tab'],
   ['visible page, needs login (an extension would be fine)', { visible: true, kind: 'login', extensionFine: true }, () => 'MyChrome, exact tab'],
   ['user asks for their own Chrome, public page', { ownChrome: true, kind: 'public' }, () => 'MyChrome, exact tab'],
-  ['unwatched page, public', { kind: 'public' }, () => 'WebFetch / curl / API'],
-  ['unwatched page, JavaScript only', { kind: 'js' }, () => 'Playwright'],
-  ['unwatched page, needs login, an extension is fine', { kind: 'login', extensionFine: true }, p => hasExt(p) ? 'extension' : 'MyChrome'],
-  ['unwatched page, needs login, no extension', { kind: 'login' }, () => 'MyChrome'],
-  ['unwatched site that blocks automation', { kind: 'blocked' }, () => 'MyChrome'],
+  ['unwatched page, public', { kind: 'public' }, () => 'open_tab'],
+  ['unwatched page, JavaScript only', { kind: 'js' }, () => 'open_tab'],
+  ['unwatched page, needs login, an extension is fine', { kind: 'login', extensionFine: true }, () => 'open_tab'],
+  ['unwatched page, needs login, no extension', { kind: 'login' }, () => 'open_tab'],
+  ['unwatched site that blocks automation', { kind: 'blocked' }, () => 'open_tab'],
 ];
 
 t('the fixtures match detection: an empty home is combination 0, a home with everything is combination 63', () => {
@@ -155,9 +167,10 @@ tNew('precedence-clause-first: in all 64 peer combinations the visible-page clau
   for (const { name, r } of FIXTURES) {
     assert.equal(r.split(CLAUSE).length - 1, 1, `${name}: the precedence clause is not there exactly once\n${r}`);
     const at = r.indexOf(CLAUSE);
-    assert.ok(at < r.indexOf('Route each page to the first tool that fits'), `${name}: the clause comes after the routing sentence`);
+    assert.equal(r.split(OPEN_TAB_SENTENCE).length - 1, 1, `${name}: the routing line is not there exactly once`);   // TIER1
+    assert.ok(at < r.indexOf(OPEN_TAB_SENTENCE), `${name}: the clause comes after the routing line`);
     for (const m of r.matchAll(/^\d+\. /gm)) assert.ok(m.index > at, `${name}: route "${r.slice(m.index, m.index + 30)}" comes before the clause`);
-    assert.ok(r.includes('It is the fallback, not the first choice, for pages the user is not watching.'), `${name}: the fallback sentence is unqualified`);
+    assert.ok(!r.includes('Which tool a site gets'), `${name}: ROUTE9's preamble is left`);   // TIER1: was required
   }
 });
 
@@ -177,7 +190,7 @@ tNew('visible-page-routing-matrix: a visible page that is public, JavaScript-onl
 
 tNew('no-switch-after-mychrome-blocker: every combination keeps the page requirement and reports the blocker; no line sends a MyChrome failure to another browser tool; an extension is named only when detected', () => {
   for (const { p, name, r } of FIXTURES) {
-    assert.ok(r.includes(BLOCKER + ' computer use can see browsers but not click in them.'), `${name}: the blocker sentence is missing\n${r}`);
+    assert.ok(r.includes(`${BLOCKER} ${COMPUTER_USE}`), `${name}: the blocker sentence is missing\n${r}`);
     assert.doesNotMatch(r, /Claude in Chrome is the next step|does not queue with MyChrome|MyChrome itself cannot reach/, name);
     for (const line of r.split('\n').filter(l => /MyChrome (?:itself )?cannot|cannot (?:act|reach)/.test(l)))
       assert.doesNotMatch(line, /Claude in Chrome|ChatGPT|Codex|Playwright|DevTools|WebFetch|curl/, `${name}: ${line}`);
@@ -190,30 +203,30 @@ tNew('no-switch-after-mychrome-blocker: every combination keeps the page require
 tNew('detection-is-not-connectivity: no combination says "installed here"; the extension route says what was found and that it is not verified connected nor bound to the window in front of the user', () => {
   for (const { p, name, r } of FIXTURES) {
     assert.doesNotMatch(r, /installed here|configured here/, name);
-    const rule3 = r.split('\n').find(l => l.startsWith('3. Needs the user\'s logged-in browser'));
+    const rule3 = r.split('\n').find(l => l.startsWith('Also here: '));   // ROUTE9: was route 3
     assert.equal(!!rule3, hasExt(p), `${name}: rule 3 present ${!!rule3}`);
     if (rule3) {
       assert.ok(rule3.endsWith(LIMITS), `${name}: ${rule3}`);
-      assert.equal(rule3.includes('(extension files found in a Chrome profile on this Mac'), p.claudeInChrome || p.codexExtension, `${name}: ${rule3}`);
-      assert.equal(rule3.includes('Playwright MCP\'s --extension in an MCP client config'), p.playwrightExtension, `${name}: ${rule3}`);
+      assert.equal(rule3.includes('(extension files on this Mac'), p.claudeInChrome || p.codexExtension, `${name}: ${rule3}`);
+      assert.equal(rule3.includes('--extension in an MCP config'), p.playwrightExtension, `${name}: ${rule3}`);
     }
-    if (p.playwrightLib && !p.playwrightMcp.length) assert.ok(r.includes('2. JavaScript page that needs no login → Playwright (found on this Mac; headless).'), name);
+    assert.ok(!r.includes('headless → '), name);   // TIER1: no `use` line names a headless tool (was: the detected Playwright)
   }
 });
 
-t('pinned sentences in every combination: CAPTCHA, wait_for_user field, ownership, Esc, computer use, doctor once; numbered routes contiguous, MyChrome the last', () => {
+t('pinned sentences in every combination: CAPTCHA, wait_for_user field, ownership, Esc, computer use, doctor once; TIER1: the open_tab line, no `use` line', () => {
   for (const { p, name, r } of FIXTURES) {
-    for (const s of ['It is the fallback, not the first choice', 'that you actually have in this session',
+    for (const s of [OPEN_TAB_SENTENCE,   // TIER1: in the place of ROUTE9's preamble and fallback sentence
       'A CAPTCHA or bot check is the user\'s: MyChrome stops (site_blocked); call wait_for_user. Never solve it or switch tools to get around it.',
-      'instead of asking in chat, call wait_for_user', 'when an element has no number, screenshot then click_at.',
-      'Do not treat another agent\'s ownership label as a read prohibition; do not close or modify its tab without a handoff.',
-      'Esc pressed twice returns user_cancelled: ask the user, do not retry.', 'computer use can see browsers but not click in them.',
+      'instead of asking in chat, call wait_for_user', 'screenshot + click_at is only for an element with no number.',
+      'you may read another agent\'s tabs, but not close or modify them without a handoff.',
+      'Esc pressed twice returns user_cancelled: ask the user, do not retry.', COMPUTER_USE,
       'one-time setup: ask the user to run `mychrome-mcp doctor` in a terminal'])
       assert.ok(r.includes(s), `${name}: missing "${s}"`);
     assert.equal(r.split('\n').filter(l => /mychrome-mcp doctor/.test(l)).length, 1, name);
-    const nums = [...r.matchAll(/^(\d+)\. /gm)].map(m => Number(m[1]));
-    assert.deepEqual(nums, Array.from({ length: hasExt(p) ? 4 : 3 }, (_, i) => i + 1), name);
-    assert.match(r, new RegExp(`^${nums.at(-1)}\\. Otherwise → MyChrome: `, 'm'), name);
+    // ROUTE9: no numbered ladder. TIER1: and no `use` line (the agent is told no route; was one line, ladder order).
+    assert.deepEqual([...r.matchAll(/^(\d+)\. /gm)], [], name);
+    assert.equal(r.split('\n').filter(l => l.startsWith('`use`: ')).length, 0, name);
   }
 });
 

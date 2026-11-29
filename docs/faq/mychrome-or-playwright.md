@@ -1,14 +1,13 @@
 # When should I use MyChrome or a headless browser?
 
-Use MyChrome when you want your assistant to join a task in the Chrome you're already using. It can work on the same signed-in page, hand a step back to you and continue the original task after you explicitly tell it to resume. It reads through Chrome Apple Events and acts through the real pointer and keyboard on your Mac, with configurable input pace and optional habit sampling.
+Use MyChrome when you want your assistant to join a task in the Chrome you're already using. It can work on the same signed-in page, hand a step back to you and continue the original task after you click Continue in MyChrome. It reads through Chrome Apple Events and, by default, acts through the real pointer and keyboard on your Mac, with configurable input pace and optional habit sampling.
 
-For a public page or API, a web fetch may be enough. For a JavaScript page that does not need your existing session, a headless browser such as Playwright can work in the background without taking over the desktop.
+MyChrome's instructions tell your assistant to open web pages with `open_tab`, and MyChrome decides how each page opens. With the default settings, every page opens in your Chrome with a brief takeover. MyChrome also has its own optional background browser, off by default: a separate headless copy of the Google Chrome installed on your Mac that can open pages not on MyChrome's site list without using your screen, mouse or keyboard, and without your Chrome profile, cookies or logins. It has not been verified on real websites.
 
 | Need | Starting point |
 |---|---|
-| Read public information or an API | Web fetch or the API |
-| Test a JavaScript page in a separate browser | Headless browser automation |
-| Continue work in your own signed-in Chrome tab | MyChrome |
+| Open a web page for a task | `open_tab`; MyChrome decides how the page opens |
+| Continue work in your own signed-in Chrome tab | MyChrome, on that exact tab |
 | Hand a step to the user, then continue the same page and task | MyChrome |
 | Complete a CAPTCHA or site access check | The user, following the site's normal process |
 

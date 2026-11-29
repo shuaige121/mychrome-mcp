@@ -16,6 +16,7 @@
  * over again between two agents; the last one in the chain puts them back.
  */
 import { mkdir, rm, writeFile, readFile, rename, link, stat, readdir } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -510,6 +511,59 @@ export async function acquireLease(label, { timeoutMs = TURN_TIMEOUT_MS, heartbe
   return l;
 }
 export function holdsLease() { return !!lease; }
+
+/** SWEEP1: is anyone waiting in `queueDir`? Read-only (removes nothing); a ticket that cannot be read counts as waiting. */
+async function ticketsWaiting(queueDir, isAlive) {
+  let names;
+  try { names = await readdir(queueDir); } catch (e) { return e.code !== 'ENOENT'; }
+  for (const name of names.filter(n => n.endsWith('.json') && !n.startsWith('.'))) {
+    let t;
+    try { t = JSON.parse(await readFile(path.join(queueDir, name), 'utf8')); } catch (e) { if (e.code === 'ENOENT') continue; return true; }
+    if (!t || !t.pid || (isAlive(t.pid) && Date.now() - (t.beat || 0) <= TICKET_STALE_MS)) return true;
+  }
+  return false;
+}
+
+/**
+ * SWEEP1: a non-waiting reservation of the input lock, for an automatic tab close (src/tabs.js sweepTabs). Busy, and
+ * fn is not called, when this process holds a task lease (no same-process re-entry, unlike withInputLock), when any
+ * live or unreadable ticket waits in the queue, or when the lock exists at all: it never queues, never steals a lock
+ * (not even a dead or stale holder's: the next agent's acquire does that), never claims or offers a takeover. While fn
+ * runs the lock is held and re-stamped; `ours()` re-reads owner.json synchronously. Released (only if still ours) when
+ * fn settles.
+ * @returns {Promise<{ok:true, result:any}|{ok:false, busy:'lease'|'queued'|'held'}>}
+ */
+export async function tryInputLock(label, fn, { lockDir = LOCK_DIR, heartbeatMs = HEARTBEAT_MS, heartbeatCapMs = HEARTBEAT_CAP_MS, isAlive = alive } = {}) {
+  if (lease) return { ok: false, busy: 'lease' };
+  if (await ticketsWaiting(`${lockDir}.queue`, isAlive)) return { ok: false, busy: 'queued' };
+  try {
+    await mkdir(path.dirname(lockDir), { recursive: true });
+    await mkdir(lockDir);
+  } catch { return { ok: false, busy: 'held' }; }
+  const token = newToken(), ownerFile = path.join(lockDir, 'owner.json');
+  const write = async () => {
+    const tmp = path.join(lockDir, `owner.json.${process.pid}.tmp`);
+    await writeFile(tmp, JSON.stringify({ pid: process.pid, since: Date.now(), label, token }));
+    await rename(tmp, ownerFile);
+  };
+  const ours = () => { try { const o = JSON.parse(readFileSync(ownerFile, 'utf8')); return o.token === token && o.pid === process.pid; } catch { return false; } };
+  try { await write(); } catch {
+    await rm(lockDir, { recursive: true, force: true }).catch(() => {});   // created just now, nobody else's yet
+    return { ok: false, busy: 'held' };
+  }
+  const t0 = Date.now();
+  let beat = Promise.resolve();
+  const timer = setInterval(() => {
+    if (Date.now() - t0 <= heartbeatCapMs) beat = beat.then(() => ours() ? write() : null).catch(() => {});
+  }, heartbeatMs);
+  timer.unref?.();
+  try { return { ok: true, result: await fn({ token, ours }) }; }
+  finally {
+    clearInterval(timer);
+    await beat;
+    if (ours()) await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
 
 /**
  * Run fn(turn) while holding the input lock. A turn that came as a hand-over whose claim fell

@@ -146,24 +146,30 @@ async function within(promise, ms, label) {
 const wfu = (args, extra = {}, limit = BUDGET + 2000) => within(call('wait_for_user', args, extra), limit, `wait_for_user ${JSON.stringify(args)}`);
 const taskFile = path.join(tmp, 'lock', 'tasks', `${process.pid}.json`);
 const readTask = async () => JSON.parse(await readFile(taskFile, 'utf8').catch(() => 'null'));
+/** CONT7-CORE r2 ("r4 interface", contracts-batch7.md): after a hand-off's observation ends, the worker's task-state file
+ * stays only to publish the hand-off still waiting for the user's Continue (`handoff`); the reminder itself is gone. */
+const reminderGone = t => t === null || (t.alert == null && t.alertToken == null && t.alertTab == null &&
+  ['pending', 'read_needed'].includes(t.handoff?.state) && Object.keys(t.handoff).sort().join() === 'generation,id,since,state,tabId,windowId');
 const handoffFile = id => path.join(T.TAB_DIR, `${id}.handoff.json`);
 const readHandoff = async id => JSON.parse(await readFile(handoffFile(id), 'utf8').catch(() => 'null'));
 const tokenOf = text => (text.match(/resume="([^"]+)"/) || [])[1] || null;
+/** TEXT7: an observation that ended (HANDOFF_NEXT): not a Continue; the Continue click (or the dialog), then read_page. */
 function assertContinuationRequired(text) {
   assert.match(text, /观察已结束/);
   assert.match(text, /不代表收到继续授权/);
-  assert.match(text, /若用户尚未在本次交接后于原对话明确说“继续”，先等待/);
-  assert.match(text, /收到后先 read_page 核对同一页面，再恢复原任务/);
-  assert.match(text, /此前的任务授权不能替代本次继续指令/);
-  assert.doesNotMatch(text, /自动接着做|自己接着做|不用回去|再接着做|用户应该已经提交|用户可能已经提交/);
+  assert.match(text, /要等用户在 MyChrome 点「继续」（或在对话框里选继续）/);
+  assert.match(text, /再 read_page 同一页面，之后才能输入/);
+  assert.doesNotMatch(text, /说“继续”|自动接着做|自己接着做|不用回去|再接着做|用户应该已经提交|用户可能已经提交/);
 }
+/** TEXT7: a still-waiting reply (the observation goes on): the hand-off ends only on the Continue click, then read_page. */
 function assertStillWaiting(r, label) {
   assert.equal(r.isError, false, `${label}: ${r.text}`);
   assert.ok(r.ms < BUDGET, `${label}: returned after ${r.ms} ms (budget ${BUDGET})`);
   assert.match(r.text, /^⏳ 用户还没处理完/, `${label}: ${r.text}`);
   assert.match(r.text, /交接没有结束/);
   assert.ok(tokenOf(r.text), `${label}: no resume token`);
-  assertContinuationRequired(r.text);
+  assert.match(r.text, /交接要等用户确认继续才结束（the user must click Continue in MyChrome \(or answer the dialog\)），之后先 read_page 同一页面再输入/);
+  assert.doesNotMatch(r.text, /观察已结束|说“继续”|自动接着做|自己接着做|不用回去|再接着做|用户应该已经提交|用户可能已经提交/);
 }
 /** A resume whose hand-off is over: a non-error "ended, no new wait" receipt, and nothing started, shown or sent. */
 async function staleResume(args, why, label) {
@@ -174,8 +180,27 @@ async function staleResume(args, why, label) {
   assert.match(r.text, why, `${label}: ${r.text}`);
   assert.match(r.text, /这次没有开始新的等待，没有提醒用户，也没有操作页面/);
   assert.match(r.text, /不带 resume 再调用 wait_for_user 重新交接/);
-  assertContinuationRequired(r.text);
+  assert.match(r.text, /交接结束也不代表收到继续授权，不要据此恢复输入/);   // TEXT7: nothing pending, so no Continue to wait for
+  assert.doesNotMatch(r.text, /说“继续”|自动接着做|自己接着做|不用回去|再接着做|用户应该已经提交|用户可能已经提交/);
   assert.equal(tokenOf(r.text), null, `${label}: a new token was issued`);
+  assert.equal(notes.length, before.notes, `${label}: the user was notified`);
+  assert.equal(sessions, before.sessions, `${label}: an input session was opened`);
+  assert.deepEqual(log.slice(before.log), [], `${label}: the page or Chrome was touched`);
+  assert.deepEqual(await readTask(), before.task, `${label}: the menu-bar state changed`);
+  return r;
+}
+/** CONT7-CORE r2 (contracts-batch7.md Amendment r4): a resume of a hand-off whose observation ended (cancelled, paused,
+ * run out, the page moved on) while it still waits for the user's Continue: it waits for that confirmation within its
+ * budget — no new hand-off, alert, highlight, notification or page operation — and says the hand-off is still pending
+ * (same token). (Before r4 these answered "ended"; a Stop still does: stop-parked.) */
+async function pendingResume(args, label) {
+  const before = { notes: notes.length, sessions, log: log.length, task: await readTask() };
+  const r = await wfu(args);
+  assert.equal(r.isError, false, `${label}: ${r.text}`);
+  assert.match(r.text, /^⏳ 用户还没确认继续/, `${label}: ${r.text}`);
+  assert.match(r.text, /the user must click Continue in MyChrome \(or answer the dialog\)/);
+  assert.equal(tokenOf(r.text), args.resume, `${label}: a new token was issued`);
+  assert.ok(r.ms < BUDGET + 500, `${label}: returned after ${r.ms} ms`);
   assert.equal(notes.length, before.notes, `${label}: the user was notified`);
   assert.equal(sessions, before.sessions, `${label}: an input session was opened`);
   assert.deepEqual(log.slice(before.log), [], `${label}: the page or Chrome was touched`);
@@ -253,7 +278,7 @@ add('new', 'resume', 'resume continues the same instance with the time left (eac
   assert.match(r.text, /^⏳ 等了 [\d.]+ 分钟，用户还没处理（在这个页面登录）/);
   assertContinuationRequired(r.text);
   assert.ok(total >= 1800 && total <= 1800 + BUDGET, `window total ${total} ms`);
-  assert.equal(await readTask(), null, 'the reminder outlived its window');
+  assert.ok(reminderGone(await readTask()), 'the reminder outlived its window');
 });
 
 add('new', 'window-end', 'a parked hand-off ends at its window end with no further call: reminder gone, registry says ended, ledger mark closed', async () => {
@@ -261,7 +286,7 @@ add('new', 'window-end', 'a parked hand-off ends at its window end with no furth
   const r = await wfu({ tab: 10, reason: '在这个页面登录', minutes: 0.02 });
   assertStillWaiting(r, 'slice');
   assert.equal((await readHandoff(10))?.pending, true);
-  await until(async () => (await readTask()) === null, 1500, 'window end');
+  await until(async () => reminderGone(await readTask()), 1500, 'window end');
   assert.equal(idx.__blocksForTests().has(10), false);
   await until(async () => (await readHandoff(10))?.pending === false, 500, 'registry end');
   const h = await readHandoff(10);
@@ -289,7 +314,7 @@ add('new', 'replace', 'a call without the token replaces the old hand-off; the o
   assert.equal((await readTask())?.alertToken, bTask.alertToken);
 });
 
-add('new', 'cancel-pause', 'cancel or pause between slices ends the hand-off (its reminder only); its token then answers "ended", no new wait', async () => {
+add('new', 'cancel-pause', 'cancel or pause between slices ends the observation (its reminder only); its token then waits for the user\'s Continue (r4), no new hand-off', async () => {
   await world();
   let r = await wfu({ tab: 10, reason: '在这个页面登录', minutes: 0.1 });
   assertStillWaiting(r, 'slice');
@@ -297,18 +322,18 @@ add('new', 'cancel-pause', 'cancel or pause between slices ends the hand-off (it
   const cancelled = await wfu({ tab: 10, resume: tokenOf(r.text) }, { signal: ac.signal });
   assert.equal(cancelled.isError, true, cancelled.text);
   assert.equal(cancelled.error?.code, 'cancelled');
-  assert.equal(await readTask(), null, 'a cancel between slices left the reminder');
-  await staleResume({ tab: 10, resume: tokenOf(r.text) }, /结束：调用被取消/, 'cancelled token');
+  assert.ok(reminderGone(await readTask()), 'a cancel between slices left the reminder');
+  await pendingResume({ tab: 10, resume: tokenOf(r.text) }, 'cancelled token');
   r = await wfu({ tab: 10, reason: '在这个页面登录', minutes: 0.1 });
   assertStillWaiting(r, 'slice 2');
   writeSettings({ paused: true });
   try {
     const paused = await wfu({ tab: 10, resume: tokenOf(r.text) });
     assert.equal(paused.isError, true); assert.equal(paused.error?.code, 'paused_by_user');
-    assert.equal(await readTask(), null);
+    assert.ok(reminderGone(await readTask()));
     assert.equal(idx.__blocksForTests().size, 0);
   } finally { writeSettings({ paused: false }); }
-  await staleResume({ tab: 10, resume: tokenOf(r.text), reason: '在这个页面登录', minutes: 0.1 }, /结束：用户在菜单栏暂停了 MyChrome/, 'paused token');
+  await pendingResume({ tab: 10, resume: tokenOf(r.text), reason: '在这个页面登录', minutes: 0.1 }, 'paused token');
 });
 
 add('new', 'input-gate', 'input on the tab while its hand-off is pending: not_sent, nothing taken over or evaluated, told to resume observing', async () => {
@@ -350,20 +375,18 @@ add('new', 'field-slices', 'a field hand-off keeps its highlight and observer be
   assert.equal(watch().length, 1, 'a resumed slice opened a second observer');
   assert.equal(watch()[0].closed, true);
   assert.equal(log.slice(before).filter(e => e.startsWith('session')).length, 0, 'the resume sent input');
-  assert.equal(await readTask(), null);
+  assert.ok(reminderGone(await readTask()));
 });
 
-add('new', 'budget-idle', 'field setup: the user never stops typing: not_sent before the budget, nothing held or clicked, nobody notified', async () => {
+add('new', 'budget-idle', 'TAKE8 (user 2026-11-08; was: not_sent before the budget, nothing held): field setup while the user never stops typing: no hands-off wait — the field click goes out at once and the hand-off is set up, within the budget', async () => {
   await world();
   state.busy = true;
   const r = await fieldHandoff({ minutes: 1 });
-  assert.equal(r.isError, true, r.text);
+  assert.equal(r.isError, false, r.text);
   assert.ok(r.ms < BUDGET, `returned after ${r.ms} ms`);
-  assert.equal(r.error?.code, 'call_deadline'); assert.equal(r.error?.inputDelivery, 'not_sent');
-  assert.match(r.text, /没有发送任何输入/);
-  evidence.push(`budget-idle: not_sent after ${r.ms} ms`);
-  assert.equal(log.some(e => /session (hold|click)/.test(e)), false, `input sent: ${log}`);
-  assert.equal(notes.length, 0); assert.equal(await readTask(), null);
+  evidence.push(`budget-idle: hand-off set up after ${r.ms} ms`);
+  assert.equal(log.filter(e => e === 'session click').length, 1, `field click: ${log}`);
+  assert.match(r.text, /用户还没处理完/);
 });
 
 add('new', 'budget-queue', 'a wait_for_user queued behind this connection\'s other call past the budget: not_sent before the budget', async () => {
@@ -400,13 +423,20 @@ add('new', 'cleanup-bound', 'the window ends inside the call and its cleanup han
 add('new', 'sweep-grace', 'another server\'s sweep: 4 s after the window end the tab stays (TTL 1 s); after the 10-minute grace it may close it', async () => {
   await world();
   await wfu({ tab: 10, reason: '在这个页面登录', minutes: 0.02 });
-  await until(async () => (await readTask()) === null, 2500, 'hand-off end');
+  await until(async () => reminderGone(await readTask()), 2500, 'hand-off end');
   await sleep(50);
   const endedAt = Date.now();
   const soon = await otherServerSweep({ now: endedAt + 4000, ttlMs: 1000 });
   assert.deepEqual(soon.calls, [], `closed right after the hand-off: ${JSON.stringify(soon)}`);
-  const late = await otherServerSweep({ now: endedAt + 10 * 60_000 + 1000, ttlMs: 1000 });
-  assert.deepEqual(late.closed, [10], JSON.stringify(late));
+  // CONT7-INTEG r1b (coordinator ruling (2)): while the hand-off waits for Continue (r4) no sweep closes its tab, past the
+  // grace too (this worker's activity record says so); once it is abandoned (a Stop) the grace rule applies as before.
+  const kept = await otherServerSweep({ now: endedAt + 10 * 60_000 + 1000, ttlMs: 1000 });
+  assert.deepEqual(kept.calls, [], `closed a tab whose hand-off waits for Continue: ${JSON.stringify(kept)}`);
+  try {
+    idx.__setTaskCancelledForTests('stop the hand-off');
+    const late = await otherServerSweep({ now: endedAt + 10 * 60_000 + 1000, ttlMs: 1000 });
+    assert.deepEqual(late.closed, [10], JSON.stringify(late));
+  } finally { idx.__setTaskCancelledForTests(null); }
 });
 
 add('new', 'sweep-recheck', 'another server planned to close an idle tab; a hand-off on it (no tab argument) starts and is resumed before its close re-check: kept', async () => {
@@ -423,7 +453,10 @@ add('new', 'sweep-recheck', 'another server planned to close an idle tab; a hand
   await writeFile(go, '1');
   const res = await within(sweeping, 10_000, 'other server sweep');
   assert.deepEqual(res.calls, [], `closed a tab handed to the user: ${JSON.stringify(res)}`);
-  assert.deepEqual(res.deferred, [11]);
+  // CONT7-INTEG r1b (coordinator ruling (2)): the hand-off still waits for Continue when the other server plans (after its
+  // listing), so this worker's activity record already keeps every tab of it: tab 11 is not planned at all (was: planned,
+  // then deferred by the close re-check). Kept either way; the re-check itself is covered by test/handoff-owner-sweep.
+  assert.deepEqual(res.deferred, []);
   assert.ok(await T.getTab(11));
 });
 
@@ -448,7 +481,7 @@ add('new', 'budget-lock', 'A1: the input lock queue leaves just under the prepar
     assert.ok(r.ms < BUDGET, `returned after ${r.ms} ms (budget ${BUDGET})`);
     assert.ok(r.ms >= BUDGET - 60 - 120 - 30, `refused at ${r.ms} ms, before the reserve was reached`);
     assert.equal(log.some(e => /session (hold|click|nativeChrome)/.test(e)), false, `input sent: ${log}`);
-    assert.equal(notes.length, 0); assert.equal(await readTask(), null);
+    assert.equal(notes.length, 0); assert.ok(reminderGone(await readTask()));
     evidence.push(`budget-lock: lock held elsewhere, not_sent after ${r.ms} ms (cut-off ${BUDGET - 180} ms)`);
   } finally { await releaseLockElsewhere(); }
 });
@@ -469,7 +502,7 @@ add('new', 'budget-blockcheck', 'A1: a slow first page check uses the budget: no
   assert.equal(r.isError, true, r.text);
   assert.equal(r.error?.code, 'call_deadline'); assert.equal(r.error?.inputDelivery, 'not_sent');
   assert.ok(r.ms < BUDGET, `returned after ${r.ms} ms`);
-  assert.equal(sessions, 0); assert.equal(notes.length, 0); assert.equal(await readTask(), null);
+  assert.equal(sessions, 0); assert.equal(notes.length, 0); assert.ok(reminderGone(await readTask()));
 });
 
 add('new', 'captcha-between', 'A2: slice → a CAPTCHA appears → read_page → it is gone → read_page: the hand-off reminder (same alert token) and the input gate are still in force', async () => {
@@ -494,7 +527,7 @@ add('new', 'captcha-between', 'A2: slice → a CAPTCHA appears → read_page →
   assertStillWaiting(again, 'resume after the challenge');
 });
 
-add('new', 'pause-parked', 'A3: a menu-bar pause between slices, with no call: within the watch interval the highlight is withdrawn and the hand-off ends; the old token then answers "ended", no new wait', async () => {
+add('new', 'pause-parked', 'A3: a menu-bar pause between slices, with no call: within the watch interval the highlight is withdrawn and the observation ends; the old token then waits for Continue (r4), no new hand-off', async () => {
   await world();
   const r = await fieldHandoff({ minutes: 0.1 });
   assertStillWaiting(r, 'field slice');
@@ -502,12 +535,12 @@ add('new', 'pause-parked', 'A3: a menu-bar pause between slices, with no call: w
   writeSettings({ paused: true });
   try {
     const t = Date.now();
-    await until(async () => state.armed === null && (await readTask()) === null, 1000, 'pause noticed with no call');
+    await until(async () => state.armed === null && reminderGone(await readTask()), 1000, 'pause noticed with no call');
     evidence.push(`pause-parked: highlight withdrawn ${Date.now() - t} ms after the pause, no call`);
     assert.ok(log.some(e => e.includes('disarm')));
     assert.equal(idx.__handoffsForTests?.().size, 0);
   } finally { writeSettings({ paused: false }); }
-  await staleResume({ tab: 10, resume: tokenOf(r.text), reason: '在这个页面登录', minutes: 0.1 }, /结束：用户在菜单栏暂停了 MyChrome/, 'paused token');
+  await pendingResume({ tab: 10, resume: tokenOf(r.text), reason: '在这个页面登录', minutes: 0.1 }, 'paused token');
 });
 
 add('new', 'last-used', 'B: start, resume and end each move lastUsed (no tab argument, so the call entry does not touch it)', async () => {
@@ -522,7 +555,7 @@ add('new', 'last-used', 'B: start, resume and end each move lastUsed (no tab arg
   await wfu({ resume: tokenOf(r.text) });
   const afterResume = await lastUsed();
   assert.ok(afterResume >= t2, 'resume did not move lastUsed');
-  await until(async () => (await readTask()) === null, 2500, 'window end');
+  await until(async () => reminderGone(await readTask()), 2500, 'window end');
   await until(async () => (await lastUsed()) > afterResume, 500, 'end did not move lastUsed');
 });
 
@@ -534,12 +567,18 @@ add('new', 'gate-default-tab', 'A4: tab omitted while the handed-off tab is Chro
   const r = await wfu({ tab: 10, reason: '在这个页面登录', minutes: 0.1 });
   assertStillWaiting(r, 'slice');
   log = [];
-  for (const [name, args] of [['press_key', { key: 'enter' }], ['click', { marker: 1 }], ['scroll', { direction: 'down' }]]) {
-    const x = await within(call(name, args), 2000, name);
-    assert.equal(x.error?.code, 'handoff_pending', `${name}: ${x.text}`);
-    assert.equal(x.error?.inputDelivery, 'not_sent');
-    assert.match(x.text, new RegExp(`resume="${tokenOf(r.text)}"`));
-  }
+  // TAKE8: an omitted tab resolves to the active tab of the user's front non-agent window: the handed-off tab is in a
+  // window of the user's here (no agent window recorded), so the omitted tab is that tab.
+  const agentState = await readFile(process.env.CHROME_BRIDGE_AGENT_STATE, 'utf8');
+  await writeFile(process.env.CHROME_BRIDGE_AGENT_STATE, JSON.stringify({ byProfile: {} }));
+  try {
+    for (const [name, args] of [['press_key', { key: 'enter' }], ['click', { marker: 1 }], ['scroll', { direction: 'down' }]]) {
+      const x = await within(call(name, args), 2000, name);
+      assert.equal(x.error?.code, 'handoff_pending', `${name}: ${x.text}`);
+      assert.equal(x.error?.inputDelivery, 'not_sent');
+      assert.match(x.text, new RegExp(`resume="${tokenOf(r.text)}"`));
+    }
+  } finally { await writeFile(process.env.CHROME_BRIDGE_AGENT_STATE, agentState); }
   assert.equal(sessions, 0, 'an input session (takeover) was opened');
   assert.deepEqual(log.filter(e => /^(native|session|eval)/.test(e)), [], `native work before the refusal: ${log}`);
   assert.ok((await readTask())?.alert, 'the refused input ended the hand-off');
@@ -560,7 +599,7 @@ add('new', 'stop-parked', 'B: a Stop (Esc twice) recorded between slices, with n
   idx.__setTaskCancelledForTests?.('some task');
   try {
     const t = Date.now();
-    await until(async () => state.armed === null && (await readTask()) === null, 1000, 'Stop noticed with no call');
+    await until(async () => state.armed === null && reminderGone(await readTask()), 1000, 'Stop noticed with no call');
     evidence.push(`stop-parked: highlight withdrawn ${Date.now() - t} ms after the Stop, no call`);
     assert.equal(idx.__handoffsForTests?.().size, 0);
   } finally { idx.__setTaskCancelledForTests?.(null); }
@@ -570,24 +609,24 @@ add('new', 'stop-parked', 'B: a Stop (Esc twice) recorded between slices, with n
 
 /* ---------------------------------------------------- round 3b: stale resume tokens (meeting 11-01 #4) */
 
-add('new', 'stale-window-end', '3b: a resume after the window ran out (no call meanwhile) answers "ended: window", no new wait', async () => {
+add('new', 'stale-window-end', '3b: a resume after the window ran out (no call meanwhile) waits for the user\'s Continue (r4), no new hand-off or highlight', async () => {
   await world();
   const r = await wfu({ tab: 10, field: 1, reason: '短信验证码', minutes: 0.02 });
   assertStillWaiting(r, 'slice');
-  await until(async () => (await readTask()) === null, 2000, 'window end');
+  await until(async () => reminderGone(await readTask()), 2000, 'window end');
   await sleep(30);
-  await staleResume({ tab: 10, field: 1, reason: '短信验证码', resume: tokenOf(r.text) }, /结束：交接窗口到时/, 'expired token');
+  await pendingResume({ tab: 10, field: 1, reason: '短信验证码', resume: tokenOf(r.text) }, 'expired token');
   assert.equal(state.armed, null, 'a highlight was armed again');
 });
 
-add('new', 'stale-done', '3b: a resume after the hand-off already reported its result answers "ended: done", no new wait', async () => {
+add('new', 'stale-done', '3b: a resume after the observation already reported its result waits for the user\'s Continue (r4), no new hand-off', async () => {
   await world();
   const r = await wfu({ tab: 10, reason: '在这个页面登录', minutes: 0.1 });
   assertStillWaiting(r, 'slice');
   setTimeout(() => { state.urls[10] = 'https://shop.test/home'; }, 40);
   const done = await wfu({ tab: 10, resume: tokenOf(r.text) });
   assert.match(done.text, /^✅ 页面已经变了/);
-  await staleResume({ tab: 10, resume: tokenOf(r.text), reason: '在这个页面登录' }, /结束：那次观察已经有结果/, 'done token');
+  await pendingResume({ tab: 10, resume: tokenOf(r.text), reason: '在这个页面登录' }, 'done token');
 });
 
 add('new', 'stale-unknown', '3b: an unknown token (not issued here) answers "unknown", no new wait, even with a reason', async () => {
@@ -613,9 +652,9 @@ add('kept', 'short-window', 'a window shorter than the budget runs out in one ca
   finally { idx.__setCallBudgetForTests?.(BUDGET); }
   assert.equal(r.isError, false);
   assert.match(r.text, /^⏳ 等了 [\d.]+ 分钟，用户还没处理（在这个页面登录）。本次观察已结束/);
-  assert.match(r.text, /若用户仍希望等待，可再调用 wait_for_user 观察，或者结束任务并告诉用户卡在哪里。不要自己去点验证码。$/m);
+  assert.match(r.text, /若用户仍希望等待，可再调用 wait_for_user 观察（交接未结束时 field 只能是文本框），或者结束任务并告诉用户卡在哪里。不要自己去点验证码。$/m);
   assertContinuationRequired(r.text);
-  assert.equal(await readTask(), null);
+  assert.ok(reminderGone(await readTask()));
 });
 
 add('kept', 'done-in-slice', 'the page moving on within the first slice ends observation with the same receipt as before', async () => {
@@ -623,8 +662,8 @@ add('kept', 'done-in-slice', 'the page moving on within the first slice ends obs
   setTimeout(() => { state.urls[10] = 'https://shop.test/home'; }, 60);
   const r = await wfu({ tab: 10, reason: '在这个页面登录', minutes: 1 });
   assert.equal(r.isError, false, r.text);
-  assert.match(r.text, /^✅ 页面已经变了（shop\.test），等了 \d+ 秒。本次观察已结束，这不代表收到继续授权。/);
-  assert.equal(await readTask(), null);
+  assert.match(r.text, /^✅ 页面已经变了（shop\.test），等了 \d+ 秒。本次观察已结束，这不代表收到继续授权：/);
+  assert.ok(reminderGone(await readTask()));
 });
 
 for (const kind of ['new', 'kept']) {

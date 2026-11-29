@@ -104,6 +104,10 @@ enum ChromeNative { ${productionFunction('promptText').replace('func promptText(
 func axIsChromePermissionPrompt(_ w: AXUIElement, pid: pid_t) -> Bool { false }
 ${productionFunction('axPageDialog')}
 ${productionFunction('axRetryPause')}
+// DIALOGDIAG1: native_dialog_final's look at its candidate is exercised by test/dialogdiag1.test.mjs; inert here.
+func axDialogCandidateLook(_ w: AXUIElement, into c: inout DialogFailure.Candidate, sheet: Bool, until scanDeadline: Date) {}
+// TOOLTIP1: the passive-window exclusion is exercised by test/tooltip1.test.mjs and test/tooltip2.test.mjs; inert here.
+func axIsPassiveChromeWindow(_ w: AXUIElement, subrole: String, until scanDeadline: Date, failing why: inout DialogFailure.Candidate.PassiveFail?) -> Bool { false }
 struct Failure: Error { let code: String; init(_ code: String, _ stage: String) { self.code = code } }
 struct Target { let chromePid: Int32; let cgWindow: Int }
 final class FrontApp {

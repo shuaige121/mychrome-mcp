@@ -7,12 +7,13 @@ import vm from 'node:vm';
 import { BridgeError } from '../src/bridge.js';
 import { RoutineError, routineMessage } from '../src/routine-runner.js';
 import { INPUT_MODES, typingSegments, typedCount, keyupCount } from '../src/guard.js';
+import * as RECEIPT from '../src/receipt.js';   // TRIM1: the refusal renderer persist / callToolInner call
 
 const source = await fs.readFile(new URL('../src/index.js', import.meta.url), 'utf8');
 function productionFunction(name) {
   const start = source.search(new RegExp(`(?:async )?function ${name}\\(`));
   assert.ok(start >= 0, `production function ${name}`);
-  return (name === 'callToolInner' ? 'function noticeTerminalRefusal() {}\n' : '') + source.slice(start, source.indexOf('\n}', start) + 2);
+  return (name === 'callToolInner' ? 'function noticeTerminalRefusal() {}\nasync function withCurrentPage(_name, args) { return args; }\n' : '') + source.slice(start, source.indexOf('\n}', start) + 2);
 }
 
 function harness(options = {}) {
@@ -107,7 +108,7 @@ function harness(options = {}) {
     FALLBACK_CODES: new Set(),
     FALLBACK_HINT: '',
     goneTabNote: () => '',
-    setupHint: () => '',
+    setupHint: () => '', RECEIPT,
     TYPED: new Map(), TYPED_MAX: 32,
   });
   // rememberTyped (C7) only when the source has it, so the checks before it still run without it.

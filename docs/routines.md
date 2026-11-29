@@ -37,30 +37,11 @@
 
 流程终态只描述这次保存步骤的运行。如果它属于 AI 更大的任务，不会据此宣告整个任务结束。
 
-## MCP 调用与重复请求
+## AI 调用
 
-使用 `routines` 工具，所有例子的 ID 都须替换成当前工具返回的真实值。
+网站流程只在 MyChrome 窗口里保存和运行。AI 用的 `routines` MCP 工具已经下架，由 `site_flow`（网站元素目录与一次调用筛选）占它的位置；这个页面的保存、运行、状态和停止不受影响，仍走窗口自己的本机通道。
 
-| action | 主要参数和结果 |
-|---|---|
-| `snapshot` / `list` / `history` | 可传 `site`、`query`、`limit`；返回网站、操作、保存的流程和候选片段。 |
-| `save` | `name`、可选 `description`、正序的连续 `eventIds`。候选片段的 `eventIds` 可直接使用。 |
-| `update` | `id`，以及 `name` 或 `archived`。 |
-| `settings` | `enabled`，控制后续自动记录。 |
-| `tabs` | 列出可明确选择的现有 Chrome 标签。 |
-| `start` / `run` | `id`、`tab`、`params`、`nonce`。`start` 立即返回；`run` 等待执行结果。 |
-| `status` | 原来的 `runId` 或 `nonce`。 |
-| `stop` / `cancel` | 原来的 `runId` 或 `nonce`，请求停止该次执行。 |
-
-```json
-{"action":"start","id":"returned-routine-id","tab":123,"params":{"input_1":"sample search","option_1":"Practice"},"nonce":"unique-run-intent-01"}
-```
-
-`params` 的键必须来自保存流程的 `parameters`，不能假设每个流程都有例子中的两项。每个值都是本次输入的字符串。GUI 的完整请求上限为 128 KiB UTF-8 JSON，包含参数和请求字段；中文通常占用多个字节。界面会在发送前拒绝超限请求，并明确显示「未发送」，不会留下不确定的运行。
-
-一次运行意图只用一个 nonce，同时保留 worker、流程、标签和参数。相同 nonce 和请求体不会再启动一份执行；修改请求体却沿用 nonce 会被拒绝。收到超时或断连时，先按原 nonce 查状态或停止，不能换 nonce 再发。
-
-正常代码热更新会移交已经结束的运行回执和请求签名，不携带输入参数；等待启动或正在执行时不切换 worker。进程崩溃、普通重启等没有回执移交的情况不支持自动重试。此时 `run_not_found` 不能证明原操作从未发生。只有检查了原运行和页面，明确要执行新的一次流程时才生成新 nonce。
+窗口发出的运行请求仍按 nonce 识别同一次运行：相同 nonce 和请求不会再启动一份执行；状态尚未确认时用「检查状态」查原运行，不要重新发起。正常代码热更新会移交已经结束的运行回执和请求签名，不携带输入参数；进程崩溃或普通重启后 `run_not_found` 不能证明原操作从未发生。
 
 ## 本机记录和适用边界
 

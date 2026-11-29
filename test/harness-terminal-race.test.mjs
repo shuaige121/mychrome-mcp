@@ -48,7 +48,7 @@ const c=vm.createContext({process,Date,console,Map,Set,Promise,clearTimeout:no,c
  preemptPageEvents:no,resumePageObservation:no,pageEventControl:no,clearPageEventTask:no,
  setTimeout:()=>1,setInterval:fn=>{c.poll=fn;return 2;},
  TASK_HOLD:hold,HOLD_ENDING:0,YIELDING:null,PLAN:null,TASK_GAP_MS:5000,TASK_CANCELLED:null,
- S:{get:()=>false},writeTaskState:no,debugLog:no,notifyUserHeld:no,pauseCleanup:()=>trace('pauseCleanup'),
+ S:{get:()=>false},writeTaskState:no,debugLog:no,notifyUserHeld:no,displayOffCleanup:async()=>'off',pauseCleanup:()=>trace('pauseCleanup'),
  holdActive:st=>st?.takeover?.active===true,queueList:async()=>[],interruptTaskPlan:no,taskInterruptionReason:x=>x,
  taskRestoreOps:()=>({now:Date.now,restoreScene:async()=>{trace('restoreScene');return {ok:true,appFrontmost:true};}})});
 vm.runInContext(${JSON.stringify(['normalizeReturnFocus','focusReturnMetadata','terminalInputFacts','mergeInterrupted','restoreHeldScene','releaseKept'].map(n=>production(guard,n)).join('\n')+'\n'+['latchTerminalTaskInterruption','endTaskHold','endTaskHoldNow','startGap'].map(n=>production(index,n)).join('\n'))},c);
@@ -226,7 +226,8 @@ await test('schema1 accepts old receipts and exact bounded productError only, re
 // Real inner catch -> CALL -> MCP wrapper -> production reply boundary ->
 // dispatch -> synchronous terminal writer. No synthetic structuredContent is
 // supplied to the harness in this fixture.
-const actualInner=production(index,'callToolInner');
+// TAKE8: the omitted-tab resolution (index.js withCurrentPage) is stubbed in this capsule (test/take8.test.mjs covers it).
+const actualInner='async function withCurrentPage(_name,args){return args;}\n'+production(index,'callToolInner');
 const bridgeErrorAt=bridge.indexOf('class BridgeError ');assert.ok(bridgeErrorAt>=0);
 const actualBridgeError=bridge.slice(bridgeErrorAt,bridge.indexOf('\n}',bridgeErrorAt)+2);
 const captureAnchor='      st.captureNativeErrorFacts?.(e);';

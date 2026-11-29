@@ -188,7 +188,8 @@ async function registration({ untouched = true, observerFails = false, openFails
     });
     vm.runInContext(source.match(/^const HANDOFF_NEXT\b.*$/m)[0] + '\n'
       + source.match(/^function blockToken\b.*$/m)[0] + '\n'
-      + functionSource('clearBlock') + '\n' + functionSource('waitForFieldObserved'), context);
+      // napUntilContinued (CONT7-CORE): the poll's wait between page checks; with no continuation entry it is the plain sleep.
+      + functionSource('clearBlock') + '\n' + functionSource('napUntilContinued') + '\n' + functionSource('waitForFieldObserved'), context);
     await context.waitForFieldObserved({ tabId: 1, startUrl: initial, field: 1, why: 'test',
       ask: { alertToken: 'current-wait' }, ms: 5000, t0: 1000, waitStartedAt: 1000 }, {
       untouched: async (seen, since) => { observed.push({ seen, since }); return untouched; },

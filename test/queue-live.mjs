@@ -74,7 +74,7 @@ async function agent(name) {
   return c;
 }
 const short = (r) => ({ tool: r.tool, t0: r.t0, t1: r.t1, isError: r.isError, head: r.text.split('\n').slice(0, 2).join(' | ').slice(0, 240),
-  queued: /按先来后到轮到这次/.test(r.text), chained: /直接接过上一个 agent 的接管/.test(r.text), handed: /做完直接交给排队的下一个任务/.test(r.text) });
+  queued: /排队 [\d.]+ 秒后轮到这次/.test(r.text), chained: /直接接过上一个 agent 的接管/.test(r.text), handed: /做完直接交给排队的下一个任务/.test(r.text) });
 // This run's own test pages in Chrome (the fixture's port is new each run, so nothing else matches).
 const testTabs = (prefix, close = false) => JSON.parse(execFileSync('osascript', ['-l', 'JavaScript', '-e', `
   const c = Application('Google Chrome'), ids = [];

@@ -54,6 +54,15 @@ try {
     execFileSync('git', ['add', '--', 'private.log'], { cwd: root });
     await assert.rejects(inspectRelease(root), /Excluded data type/);
   });
+  await run('rejects an archived internal note by its path, even when tracked and explicitly listed', async () => {
+    const note = 'docs/archive/discussion-round3/summary.md';
+    await fs.mkdir(path.join(root, path.dirname(note)), { recursive: true });
+    await fs.writeFile(path.join(root, note), '# Internal process note fixture\n');
+    execFileSync('git', ['add', '--', note], { cwd: root });
+    await manifest([...standard, note]);
+    await assert.rejects(inspectRelease(root), /Excluded data type in manifest: docs\/archive\/discussion-round3\/summary\.md/,
+      'docs/archive/ in the manifest is refused by path (FORBIDDEN)');
+  });
   await run('rejects a symlinked directory instead of following it', async () => {
     await fs.mkdir(path.join(temp, 'elsewhere'));
     await fs.writeFile(path.join(temp, 'elsewhere/secret.md'), 'not source');

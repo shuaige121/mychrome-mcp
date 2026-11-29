@@ -206,6 +206,7 @@ test('emergency tokens enter the production input gate and release a between-act
     PLAN: { task: th.task }, YIELDING: null,
     setInterval: fn => { poll = fn; return 1; },
     endTaskHold: async () => { released++; }, pauseCleanup: () => { cleaned++; },
+    armPlanGap: () => {},   // HOLDGAP1: a plan's gap timer (startGap arms it for a plan's hold); not this case's subject
     pausedError: () => Object.assign(new Error('Paused'), { code: 'paused_by_user' }),
   });
   vm.runInContext(block(index, 'function pausedCheck(') + '\n' + block(index, 'function startGap('), context);

@@ -29,6 +29,7 @@ import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import * as RECEIPT from '../src/receipt.js';   // TRIM1: the refusal renderer persist / callToolInner call
 
 const ATTEMPT_MS = 1700, LIMIT_MS = 4000, QUICK_MS = 60;
 const TITLE = 'Private fixture title 7f3a', URL_ = 'https://private-fixture.invalid/secret-path-7f3a';
@@ -298,14 +299,14 @@ add('new', 'text-samples', 'each tagged activation refusal names the front app (
   });
 });
 
-add('new', 'text-input-states', 'input detected (the hands-off wait waited; the hold swallowed keys), checked and none (every attempt: a read and a counted hold end), or unknown (a read failed, a hold end gave no counts or failed, in any attempt)', async () => {
+add('new', 'text-input-states', 'input detected (TAKE8: the hands-off reading saw input, never waited out; the hold swallowed keys), checked and none (every attempt: a read and a counted hold end), or unknown (a read failed, a hold end gave no counts or failed, in any attempt)', async () => {
   let reads = 0;
   const noCounts = { ok: true, takeover: { active: false } };
   const failSecond = () => (++reads >= 2 ? (() => { throw new Error('idle read failed (fixture)'); })() : QUIET());
   // [label, world options, expected line, the refusal: [code, reason, front, row keyWindowIsTarget]]
   const other = ['activate_unconfirmed', 'other_app_front', '「Terminal」', false], movedRefusal = ['window_changed', 'unknown', '未知', undefined];
   await each([
-    ['waited', { idle: () => (++reads === 1 ? { ok: true, idle: 0.2, keyIdle: 0.2, held: [] } : QUIET()) }, '这次调用期间检测到了键盘或鼠标输入（等过用户停手）。', other],
+    ['waited', { idle: () => (++reads === 1 ? { ok: true, idle: 0.2, keyIdle: 0.2, held: [] } : QUIET()) }, '这次调用期间检测到了键盘或鼠标输入（接管前读到）。', other],
     ['swallowed', { swallowedKeys: 2 }, '这次调用期间检测到了键盘或鼠标输入（接管期间拦下了输入）。', other],
     ['checked, none', {}, NONE, other],
     ['idle read failed', { idle: () => { throw new Error('idle read failed (fixture)'); } }, UNKNOWN, other],
@@ -336,11 +337,12 @@ add('new', 'field-focus', 'production persist and armAsk: the field focus refusa
   const fn = name => { const a = SOURCE.search(new RegExp(`(?:async )?function ${name}\\(`)); assert.ok(a >= 0, name); return SOURCE.slice(a, SOURCE.indexOf('\n}', a) + 2); };
   const konst = name => { const a = SOURCE.indexOf(`const ${name} =`); assert.ok(a >= 0, name); return SOURCE.slice(a, SOURCE.indexOf(';\n', a) + 1); };
   class BridgeError extends Error { constructor(code, message) { super(message); this.code = code; } }
-  const c = vm.createContext({ BridgeError, Error, Object, Array, Set, Number, Math, Date, JSON, Promise,
+  const c = vm.createContext({ BridgeError, Error, Object, Array, Set, Number, Math, Date, JSON, Promise, RECEIPT,
     process: { env: {} }, uiEnglish: () => false, CALL: { getStore: () => ({}) }, RETRY: { maxMs: 600_000, few: 3, pauseMs: 1 }, USER_IDLE_MAX_WAIT_MS: 60_000,
     sleep: async () => {}, cancelledError: () => new BridgeError('cancelled', 'cancelled'), userIdleS: () => 0,
     gatedPageScript: async () => 'ask', passGate: r => r, B: { evalInPage: async () => ({ ok: true, armed: false, error: 'focus_unconfirmed' }) } });
-  vm.runInContext(['RETRY_WAIT', 'RETRY_FEW', 'SECURE_WAIT_MS', 'AGENT_PARTIAL', 'FOCUS_AGENT_LINE', 'idleForAttempt'].map(konst).join('\n') +
+  // TAKE8: persist no longer has idleForAttempt (no hands-off wait to lengthen between attempts).
+  vm.runInContext(['RETRY_WAIT', 'RETRY_FEW', 'SECURE_WAIT_MS', 'AGENT_PARTIAL', 'FOCUS_AGENT_LINE'].map(konst).join('\n') +
     '\n' + fn('persist') + '\n' + fn('armAsk') + '\nglobalThis.persist = persist; globalThis.armAsk = armAsk;', c);
   const attempts = async make => { let n = 0; const e = await c.persist(async () => { n++; throw await make(); }).catch(x => x); return { n, e }; };
   // (a) armAsk's own refusal, even with no guard ledger to say the field click went out.
@@ -391,10 +393,12 @@ add('new', 'agent-line', 'FOCUS_AGENT_LINE is exactly the user decision 3 text (
 
 add('new', 'instructions', 'serverInstructions() carries the user decision 3 sentence verbatim, once, and not the old no-self-activation one', async () => {
   const text = idx.serverInstructions({ home: '/nonexistent-home', execPath: '/nonexistent/node' });
-  const sentence = 'If MyChrome cannot bring Chrome to the front, you may activate Chrome yourself (osascript … activate), read_page the same tab ' +
-    'and retry once; never switch browser tools for it, and do not ask the user to click the window.';
+  // TRIM2 (batch 6): shortened; "never switch browser tools" for a focus refusal is the routing blocker sentence (src/peers.js), checked below.
+  const sentence = 'If MyChrome cannot bring Chrome to the front, you may activate it yourself (osascript … activate), read_page the same tab ' +
+    'and retry once; do not ask the user to click the window.';
   assert.equal(text.split(sentence).length, 2, `the sentence, exactly once: ${text}`);
   assert.doesNotMatch(text, /not yours to fix|never activate Chrome or switch apps yourself/, 'the old sentence survived');
+  assert.match(text, /Never switch browser tools to get around a focus refusal/, 'no tool switch for a focus refusal');
   evidence.push(`instructions: ${text.length} characters`);
 });
 

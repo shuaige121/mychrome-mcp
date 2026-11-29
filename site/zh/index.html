@@ -31,7 +31,7 @@
   "@type": "SoftwareApplication",
   "@id": "https://shuaige121.github.io/mychrome-mcp/#mychrome",
   "name": "MyChrome",
-  "description": "MyChrome 是本机运行的 MCP server，带原生 macOS app。它让 Codex、Claude Code 和其他本机 stdio MCP 客户端在你正在使用的 Google Chrome 中操作，沿用现有标签页、已登录账号及真实鼠标和键盘。",
+  "description": "MyChrome 是本机运行的 MCP server，带原生 macOS app。它让 Codex、Claude Code 和其他本机 stdio MCP 客户端在你正在使用的 Google Chrome 中操作，沿用现有标签页和已登录账号，默认使用真实鼠标和键盘。",
   "operatingSystem": "macOS 13 or later (Apple Silicon)",
   "softwareRequirements": "Google Chrome in /Applications; native arm64 Node.js 24+ recommended, 20.19+ or 22.13+ supported; Git; Xcode Command Line Tools; local stdio MCP client",
   "license": "https://github.com/shuaige121/mychrome-mcp/blob/main/LICENSE",
@@ -53,7 +53,7 @@
         <div class="hero-copy">
           <p class="eyebrow">你的 Chrome · 你的节奏</p>
           <h1>你的 Chrome，<br><em>随时多一双手。</em></h1>
-          <p class="intro">MyChrome 是本机运行的 MCP server，带原生 macOS app。它让 Codex、Claude Code 和其他本机 stdio MCP 客户端在你正在使用的 Google Chrome 中操作，沿用现有标签页、已登录账号及真实鼠标和键盘。</p><p class="audience-note">面向需要自己的 Chrome 登录状态、现有标签页，或与助手在同一页面协作的 Mac 用户。</p>
+          <p class="intro">MyChrome 是本机运行的 MCP server，带原生 macOS app。它让 Codex、Claude Code 和其他本机 stdio MCP 客户端在你正在使用的 Google Chrome 中操作，沿用现有标签页和已登录账号，默认使用真实鼠标和键盘。</p><p class="audience-note">面向需要自己的 Chrome 登录状态、现有标签页，或与助手在同一页面协作的 Mac 用户。</p>
           <div class="actions">
             <a class="button primary" href="getting-started.html">开始使用 <span aria-hidden="true">↗</span></a><a class="text-link" href="#film">看 38 秒介绍 <span aria-hidden="true">↓</span></a>
           </div>
@@ -86,8 +86,8 @@
             <li>
               <span class="story-number" aria-hidden="true">04</span>
               <div>
-                <h2>说声继续，接着做</h2>
-                <p>在原对话中明确说“继续”，助手应重新读取页面再继续任务。是否继续由助手遵守交接指令；MyChrome 不强制执行跨客户端的继续授权检查。</p>
+                <h2>点“继续”，接着做</h2>
+                <p>处理完后在 MyChrome 中点“继续”，或在 AI 客户端的确认对话框中同意；只在对话中回复不算。助手重新读取页面后再继续任务。</p>
               </div>
             </li>
           </ol>
@@ -99,9 +99,9 @@
           <p>网页是你的，节奏也可以是你的。</p>
           <span>原生 macOS app · 现有 Chrome · 本机 MCP · 无需扩展或调试端口</span>
         </div>
-      </section><section class="section wrap routing-section" id="when-to-use"><div class="section-heading"><h2>什么时候使用 MyChrome，什么时候使用其他浏览器工具</h2></div><div class="next-list"><article><h3>公开页面和 API</h3><p>公开信息优先使用 API 或 web fetch。</p></article>
-<article><h3>无需登录的 JavaScript 页面</h3><p>页面不需要你的登录会话时，优先使用 headless Playwright。</p></article>
-<article><h3>你自己的 Chrome、登录状态或共享页面</h3><p>任务需要现有标签页、已登录账号，或你与助手正在协作的同一页面时，使用 MyChrome。</p></article>
+      </section><section class="section wrap routing-section" id="when-to-use"><div class="section-heading"><h2>助手怎样打开网页</h2></div><div class="next-list"><article><h3>打开网页</h3><p>MyChrome 的指令要求助手用 <code>open_tab</code> 打开网页，每个页面怎样打开由 MyChrome 决定。默认设置下，每个页面都在你的 Chrome 中打开，并短暂接管鼠标和键盘。</p></article>
+<article><h3>可选的后台浏览器</h3><p>默认关闭。开启后，不在 MyChrome 网站名单上的页面可以在单独的无界面（headless）Google Chrome 中打开。它使用你 Mac 上已安装的 Google Chrome，不占用你的屏幕、鼠标和键盘，也不使用你的 Chrome profile、Cookie 或登录状态。尚未在真实网站上验证。</p></article>
+<article><h3>你自己的 Chrome、登录状态或共享页面</h3><p>你让助手处理已打开的页面或你自己的 Chrome 时，MyChrome 的指令会要求它使用那个确切的标签页。</p></article>
 <article><h3>限制自动化访问的网站</h3><p>能否完成取决于网站、账号权限和当前页面。遇到 CAPTCHA 或机器人检查时，MyChrome 停止并交给你处理，不会代为解决；遇到拒绝访问或限流，助手应停止并报告。</p></article></div></section>
       <section class="section wrap film-section" id="film" aria-labelledby="film-title">
         <div class="section-heading">
@@ -205,7 +205,7 @@
           <div>
             <p class="eyebrow">控制权在你手里</p>
             <h2>你和 AI，<br>轮流接着做。</h2>
-            <p>助手使用 Mac 的真实鼠标和键盘；接管卡片显示任务、每一步和剩余时间。接管期间，普通实体输入会被拦截。遇到 CAPTCHA 或机器人检查时，MyChrome 停止并交给你处理，不会代为解决。</p>
+            <p>默认情况下，助手使用 Mac 的真实鼠标和键盘；接管卡片显示任务、每一步和剩余时间。接管期间，普通实体输入会被拦截。遇到 CAPTCHA 或机器人检查时，MyChrome 停止并交给你处理，不会代为解决。</p>
           </div>
           <div class="control-details">
             <div class="key-pair" aria-label="快速连按两次 Escape">

@@ -202,6 +202,27 @@ export const BURST_MIN = 3;
 export const BURST_MAX = 8;
 /** Only a calibrated scroller more than two viewports away may use a longer burst. */
 export const FAR_BURST_MAX = 24;
+/** FIELDFIX1: past MAX_SCROLL_BURSTS, one more burst is allowed only right after a burst that brought the aim at least one
+ * nominal notch (PX_PER_NOTCH) closer to its zone (scrollDistance), and never more than this many in all. A target ~7000+ px
+ * below the top of a freshly opened list needs more than 12 bursts (field 2026-11-24: the first click ran out of bursts, the
+ * same call then succeeded from where it had stopped). 24 bursts reach ~15000 px; each burst is bounded as before. */
+export const MAX_SCROLL_BURSTS_PROGRESS = 24;
+
+/**
+ * FIELDFIX1: how far (CSS px) the aim still is from the middle of the zones that do not show it (aimBlockers at the middle of
+ * the landing band, so the same page gives the same number): 0 when nothing hides it; Infinity when a box hides it sideways
+ * (no vertical wheel helps). Only for comparing two locate results of one target.
+ */
+export function scrollDistance(loc) {
+  const blockers = aimBlockers(loc, () => 0.5);
+  if (blockers.some(b => b.axis === 'x')) return Infinity;
+  return blockers.reduce((n, b) => n + (Number.isFinite(b.need) && b.need > 0 ? b.need : 0), 0);
+}
+/** FIELDFIX1: the aim is at least one nominal notch closer to its zones after a burst (`before` → `after` locate results). */
+export function scrollProgressed(before, after) {
+  const a = scrollDistance(before), b = scrollDistance(after);
+  return Number.isFinite(a) && Number.isFinite(b) && b <= a - Math.min(a, PX_PER_NOTCH);
+}
 
 /**
  * Every box that must show the aim point but does not: each clipping
@@ -1440,9 +1461,9 @@ export function stopRestoreLine(r) {
   if (r.appRestored) {
     return '已把前台切回你原来用的 App（光标和 Chrome 窗口没有动）' +
       (kind === 'key' || kind === 'flags' ? '；你按下的第一个键可能已经进了 agent 的网页，请检查一下。' : '。') +
-      '需要的话，等你停手后让 agent 重试。';
+      '需要的话，让 agent 重试。';
   }
-  return '没有把光标和前台窗口拉回原处，一切保持你现在的样子。需要的话，等你停手后让 agent 重试。';
+  return '没有把光标和前台窗口拉回原处，一切保持你现在的样子。需要的话，让 agent 重试。';
 }
 
 /**

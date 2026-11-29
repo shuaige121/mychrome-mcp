@@ -12,12 +12,13 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { normalizeReturnFocus, releaseKept } from '../src/guard.js';
 import { BridgeError } from '../src/bridge.js';
 import { RoutineError, routineMessage } from '../src/routine-runner.js';
+import * as RECEIPT from '../src/receipt.js';   // TRIM1: the refusal renderer persist / callToolInner call
 
 const source = await fs.readFile(new URL('../src/index.js', import.meta.url), 'utf8');
 function productionFunction(name) {
   const start = source.search(new RegExp(`(?:async )?function ${name}\\(`));
   assert.ok(start >= 0, `production function ${name}`);
-  return (name === 'callToolInner' ? 'function noticeTerminalRefusal() {}\n' : '') +  source.slice(start, source.indexOf('\n}', start) + 2);
+  return (name === 'callToolInner' ? 'function noticeTerminalRefusal() {}\nasync function withCurrentPage(_name, args) { return args; }\n' : '') +  source.slice(start, source.indexOf('\n}', start) + 2);
 }
 function productionConstant(name) {
   const match = source.match(new RegExp(`^const ${name} = .+;$`, 'm'));
@@ -45,7 +46,9 @@ function harness({ plan = true, task = 'Read the whole paper' } = {}) {
     GUI_SERVICE: null,
     TASK_HOLD: null, TASK_CANCELLED: null, YIELDING: null,
     HOLD_ENDING: 0, INFLIGHT: 0, LAST_CALL_END: 0, GOTO: { running: false },
-    TASK_GAP_MS: 30_000, PLAN_GAP_MS: 90_000, PANEL_TASK_KEEP_MS: 600_000,
+    TASK_GAP_MS: 30_000, PLAN_GAP_MS: 120_000, PANEL_TASK_KEEP_MS: 600_000,
+    // HOLDGAP1: a plan's hold between steps (armPlanGap): the gap, the 30-minute limit, this session's calls, the row.
+    PLAN_HOLD_MAX_MS: 1_800_000, PLAN_ACTIVITY: { at: 0, calls: 0 }, RECORD: false,
     TASK_LIMITS: { takeoverMaxMs: 1_800_000, takeoverIdleMs: 60_000 },
     NOTES: [], BLOCKS: new Map(), HANDOFFS: new Map(),
     STUCK: { n: 0, last: '', toldAt: 0, since: 0 },
@@ -79,7 +82,8 @@ function harness({ plan = true, task = 'Read the whole paper' } = {}) {
   const fnNames = ['actionReturnFocus', 'focusReturnNote', 'latchTerminalTaskInterruption', 'clearTaskPlan', 'interruptTaskPlan', 'taskInterruptionReason',
     'taskInterruptedError', 'conversationInputCheck', 'suspendForConversationReply', 'post',
     'maintainTaskAfterError', 'pauseCleanup', 'feedSnapshot', 'taskFeedMessage', 'taskPlanTool',
-    'taskKey', 'startGap', 'taskRun', 'handoverRefusal', 'endParkedHandoffs'];
+    'taskKey', 'startGap', 'taskRun', 'handoverRefusal', 'endParkedHandoffs', 'planKeepAwake',
+    'holdGapWords', 'armPlanGap', 'planGapDue', 'autoReleaseNote', 'autoRetakeNote', 'autoReleaseTaskHold'];
   vm.runInContext([
     ...['holdActive', 'givenBackBy'].map(productionConstant),
     ...fnNames.map(productionFunction),
@@ -128,19 +132,33 @@ await check('task acknowledgement is generic and concise', async () => {
   assert.match(reply, /Review an official page/);
 });
 
-await check('an explicit plan survives long thinking gaps and never yields to a queued agent', async () => {
+// HOLDGAP1 (2026-11-22): this case asserted the old unlimited hold (no gap timer, eight 15-minute polls kept it). An explicit
+// plan still never yields to a queued agent and its polls never release it; its hold between steps now ends cleanly after
+// PLAN_GAP_MS without a call (the plan kept, not interrupted, not cancelled).
+await check('an explicit plan never yields to a queued agent; between steps only the plan gap (HOLDGAP1) gives its hold back', async () => {
   const h = harness();
   h.state.queue = [{ inherit: true, task: 'Other agent' }];
   h.c.startGap(h.th);
-  assert.equal(h.timers.some(t => t.kind === 'timeout' && t.active), false);
+  const gap = h.timers.find(t => t.kind === 'timeout' && t.active);
+  assert.equal(gap?.ms, h.c.PLAN_GAP_MS, 'the plan gap is armed between steps');
   for (let i = 0; i < 8; i++) {
-    h.state.now += 15 * 60_000;
+    h.state.now += 10_000;
     await h.poll();
   }
   assert.equal(h.c.TASK_HOLD, h.th);
   assert.equal(h.count('release'), 0);
   assert.equal(h.count('yield'), 0);
   assert.equal(h.count('status'), 8, 'stop and helper liveness remain monitored');
+  h.state.now += h.c.PLAN_GAP_MS;
+  await gap.fn();
+  await new Promise(r => setImmediate(r));
+  assert.equal(h.count('release'), 1);
+  assert.equal(h.c.TASK_HOLD, null);
+  assert.equal(h.c.PLAN.task, h.th.task, 'the plan is kept');
+  assert.equal(h.c.PLAN.interrupted, undefined);
+  assert.equal(h.c.TASK_CANCELLED, null);
+  assert.equal(h.c.PLAN.autoReleased?.why, 'plan_idle');
+  assert.equal(h.count('yield'), 0);
 });
 
 await check('an explicit plan remains the action identity after the old ten-minute cache expires', async () => {
@@ -229,7 +247,9 @@ await check('updating a same-name explicit plan retains its existing continuous 
   assert.equal(h.c.TASK_HOLD, h.th);
   assert.equal(h.th.poll, watcher);
   assert.equal(watcher.active, true);
-  assert.equal(h.timers.some(t => t.active && t.kind === 'timeout'), false);
+  // HOLDGAP1: this asserted no timer at all (the old unlimited hold); the retained hold keeps its one plan-gap timer.
+  assert.deepEqual(h.timers.filter(t => t.active && t.kind === 'timeout'), [h.th.timer]);
+  assert.equal(h.th.timer.ms, h.c.PLAN_GAP_MS);
   assert.equal(h.c.PLAN.steps.length, 4);
 });
 
@@ -356,7 +376,7 @@ await check('a recoverable tool error preserves the same verified healthy hold a
     },
     noteOutcome: (ok, error) => h.calls.push(['outcome', ok, error?.code]),
     FALLBACK_CODES: new Set(), FALLBACK_HINT: '',
-    goneTabNote: () => '', setupHint: () => '',
+    goneTabNote: () => '', setupHint: () => '', RECEIPT,
   });
   vm.runInContext(productionFunction('callToolInner'), h.c);
   const reply = await h.c.callToolInner('click', {}, {}, async () => '');
@@ -500,7 +520,7 @@ function planToolPath({ held = false, code = null } = {}) {
   if (held) h.c.startGap(h.th); else h.c.TASK_HOLD = null;
   Object.assign(h.c, {
     CALL: { getStore: () => (io.store ||= {}) }, pauseGate: async () => {}, touchTab: async () => {},
-    noteOutcome: () => {}, goneTabNote: () => '', setupHint: () => '', lockInfo: () => ({}),
+    noteOutcome: () => {}, goneTabNote: () => '', setupHint: () => '', RECEIPT, lockInfo: () => ({}),
     acquireLease: async () => { io.leases++; return { release: async () => {} }; },
     runInputAction: async () => { io.runs++; return { outcome: 'ok', out: 'clicked', kept: h.th.kept }; },
   });
@@ -683,7 +703,9 @@ await check('task_plan advertises optional focus enum and explicit protocol with
   assert.deepEqual(Array.from(taskDescriptor.inputSchema.properties.return_focus.enum), ['current', 'origin']);
   assert.equal(taskDescriptor.inputSchema.required?.includes('return_focus') || false, false);
   assert.match(taskDescriptor.description, /always.*return_focus/i);
-  assert.match(taskDescriptor.description, /legacy|omit/i);
+  // TEXT7 (contracts-batch7.md "TEXT7 scope" item 3): SCHEMA7 refuses a new plan without return_focus at admission, so the
+  // description no longer advertises the legacy omission (the published schema still does not list it as required).
+  assert.doesNotMatch(taskDescriptor.description, /legacy|omi(t|ssion)/i);
 });
 for (const mode of ['current', 'origin']) await check(`${mode} plan omission retains policy and conflicting held changes have zero side effects`, async () => {
   const h = harness({ plan: false }); h.c.TASK_HOLD = null;
@@ -842,8 +864,10 @@ async function terminalDoneDispatch({mode='origin',planned=true,endVariant='abor
   const text=reply.content[0].text;assert.match(text,/已忽略 return_focus/);assert.match(text,/键盘鼠标接管已结束/);
   if(mode!=='origin'){assert.equal(events.some(x=>['handBack','restore','warp'].includes(x)),false);assert.match(text,/未请求焦点恢复/);}
   if(mode==='invalid')assert.match(text,/焦点归还策略缺失或无效/);
-  if(endVariant!=='healthy'||prior){assert.doesNotMatch(text,/✅/);assert.match(text,/中断|未完成|停止/);}
-  else if(planned)assert.match(text,/✅/);
+  // TAKE8: the user's keys or mouse while things were put back (interrupted / session_interrupted, a confirmed release)
+  // do not make the task unfinished; Esc twice (aborted) or an earlier interruption still does.
+  if(endVariant==='aborted'||prior){assert.doesNotMatch(text,/✅/);assert.match(text,/中断|未完成|停止/);}
+  else{assert.doesNotMatch(text,/未完成|中断了/);if(planned)assert.match(text,/✅/);}
   if(prior)assert.ok(text.includes(prior));
   if(endVariant==='aborted')assert.equal(h.c.TASK_CANCELLED,h.th.task);
   return {h,text,events};
@@ -860,8 +884,9 @@ await check('terminal SDK done preserves a prior unfinished reason without recre
 await check('valid done-terminal-evidence-dropping mutant cannot report normal completion',async()=>{
   const actual=productionFunction('taskPlanTool'),anchor='end?.terminalInterrupted === true';
   assert.equal(actual.split(anchor).length-1,1);
-  await terminalDoneDispatch({planned:true,mode:'origin',endVariant:'interrupted'});
-  await assert.rejects(terminalDoneDispatch({planned:true,mode:'origin',endVariant:'interrupted',taskPlanCode:actual.replace(anchor,'false')}),e=>e.code==='ERR_ASSERTION');
+  // TAKE8: the terminal evidence that still makes a task unfinished is a stop (Esc twice), not the user's input alone.
+  await terminalDoneDispatch({planned:true,mode:'origin',endVariant:'aborted'});
+  await assert.rejects(terminalDoneDispatch({planned:true,mode:'origin',endVariant:'aborted',taskPlanCode:actual.replace(anchor,'false')}),e=>e.code==='ERR_ASSERTION');
 });
 
 console.log(`task-lifecycle: ${passed} passed, ${failures.length} failed`);

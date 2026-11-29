@@ -2,7 +2,7 @@
 
 **Keep browsing. Bring in AI when you need a hand.**
 
-MyChrome is a local MCP server with a native macOS app. It lets Codex, Claude Code and other local stdio MCP clients work in the Google Chrome you already use, with your existing tabs, signed-in accounts and real mouse and keyboard.
+MyChrome is a local MCP server with a native macOS app. It lets Codex, Claude Code and other local stdio MCP clients work in the Google Chrome you already use, with your existing tabs, signed-in accounts and, by default, the real mouse and keyboard.
 
 [Website](https://shuaige121.github.io/mychrome-mcp/) · [Source installation and permissions](https://shuaige121.github.io/mychrome-mcp/getting-started.html) · [MyChrome FAQ](https://shuaige121.github.io/mychrome-mcp/faq.html) · [中文](README.zh-CN.md)
 
@@ -12,11 +12,11 @@ MyChrome is a local MCP server with a native macOS app. It lets Codex, Claude Co
 <p align="center"><sub>The takeover card MyChrome shows while your assistant uses the mouse and keyboard.<br>Rendered from MyChrome's own code with a sample task; not a screen recording.</sub></p>
 
 
-## When to use MyChrome vs. other browser tools
+## How your assistant opens pages
 
-- **Public pages and APIs.** Use an API or web fetch first for public information.
-- **JavaScript pages without a login.** Use headless Playwright first when the page does not need your signed-in session.
-- **Your own Chrome, login or shared page.** Use MyChrome when the task needs your existing tabs, signed-in accounts or a page you and your assistant are working on together.
+- **Opening pages.** MyChrome’s instructions tell your assistant to open web pages with `open_tab`, and MyChrome decides how each page opens. With the default settings, every page opens in your Chrome with a brief takeover.
+- **Optional background browser.** Off by default. When you turn it on, pages that are not on MyChrome’s site list can open in a separate headless copy of the Google Chrome installed on your Mac, without using your screen, mouse or keyboard and without your Chrome profile, cookies or logins. It has not been verified on real websites.
+- **Your own Chrome, login or shared page.** When you ask your assistant to work on a page you already have open or in your own Chrome, MyChrome’s instructions direct it to that exact tab.
 - **Sites that block automation.** Website compatibility depends on the site, account permissions and current page. At a CAPTCHA or bot check, MyChrome stops and hands over; it does not solve it. On access denial or rate limits, the assistant should stop and report.
 
 ## How it works
@@ -24,9 +24,7 @@ MyChrome is a local MCP server with a native macOS app. It lets Codex, Claude Co
 1. Browse as usual with your tabs and signed-in accounts.
 2. In your existing AI conversation, name the page (title or URL) and the outcome. The assistant reads it first, works within your authorization and checks the result.
 3. Take over for passwords, verification codes or other personal steps.
-4. Explicitly say “continue” in the original conversation. The assistant should reread the page before resuming.
-
-Continuation follows the assistant’s instructions; MyChrome does not enforce a cross-client continuation gate.
+4. Click Continue in MyChrome, or accept your AI client’s continue dialog if it shows one. Until then MyChrome refuses input on that tab; a reply in the chat alone does not count. The assistant rereads the page before resuming.
 
 ## Example requests
 
@@ -54,17 +52,25 @@ Yes. New conversation (⌘N) starts a separate conversation with an installed, s
 
 MyChrome runs on the Mac whose Chrome it controls. Your AI client supplies model access under its own account; its charges or subscription may apply.
 
-## New in 0.15.0
+## New in 0.16.0
 
-- **Claude Code conversation mirror.** In 0.15.0, a terminal Claude Code session connected to MyChrome appears as a read-only mirror of your prompts and Claude’s reply text from connection time. During takeover, the sidebar shows Claude’s reply text. Thinking, tool calls and tool results are not shown. You reply in the terminal; MyChrome never types into it. Mirror text stays in memory and is not written to logs or files. It is on by default; set `CHROME_BRIDGE_CLAUDE_FEED=0` in the MCP server’s environment and reconnect the MCP client to turn it off.
+- **Pages open with `open_tab` alone.** Your assistant opens pages with just a URL; the reason argument is now optional. The separate `site_route` tool is gone, and older prompts that call it get a short reply pointing to `open_tab`.
 
-- **Focus handling.** In 0.15.0, MyChrome brings Google Chrome forward before acting when it is not in front. It uses the pointer landing point and checks the page’s keyboard focus before every key. If it still cannot act, it returns quickly and says what was in front and whether anything was sent.
+- **Optional background browser, off by default.** With `CHROME_BRIDGE_HEADLESS=1` in the MCP server’s environment, or `"headless": true` in MyChrome’s settings file, pages that are not on MyChrome’s site list can open in its own background browser, a separate headless copy of the Google Chrome already installed on your Mac, instead of in your Chrome window. Background pages never use your screen, mouse or keyboard, and never see your Chrome profile, cookies or logins. Pressing Esc twice does not stop work in a background page; the pause control does. The background browser is not disguised, so some sites refuse it at first. Not yet verified on real websites.
 
-- **A bounded wait for text recognition.** In 0.15.0, if text recognition is slow, a screenshot returns about 8 seconds after recognition starts, with the image and a note that the text was not ready. Background warm-up checks for ongoing input before starting and defers when it finds any.
+- **Optional script input, off by default.** With `CHROME_BRIDGE_INPUT_LANE=auto`, dropdowns and text fields on sites outside the anti-automation list are filled by page script, without taking over your mouse and keyboard. Listed sites, submit steps and private fields keep real input. A 403 or human check pauses the site for 16 minutes and moves it to real input. Not yet tried in real Chrome.
 
-- **Use the page you already have open.** In 0.15.0, when you ask the assistant to work on a page you already have open or in your own Google Chrome, MyChrome’s instructions direct it to that exact tab ahead of other browser tools. Reconnect the MCP client to receive the new instructions.
+- **Continue in MyChrome after a hand-off.** After your assistant hands a page to you, MyChrome refuses input on that tab until you click Continue in MyChrome or accept your AI client’s continue dialog; a reply in the chat alone does not count. The assistant then rereads the page before going on.
 
-- **MyChrome in your language.** In 0.15.0, MyChrome’s windows and notifications follow your Mac’s language (English or Chinese), with a Language setting under Settings in the menu bar panel. The takeover card and sidebar also follow that language. You can set `CHROME_BRIDGE_UI_LANG=en|zh`; agent-facing tool text does not change.
+- **Takeover gives itself back.** If your assistant makes no MyChrome call for 2 minutes, or a takeover has lasted 30 minutes, MyChrome returns your mouse and keyboard. The task is kept and continues on the next step.
+
+- **Fewer stuck sessions.** A call that keeps failing the same way is refused after three tries, and failed replies say what to do next. If Chrome stops answering, a page read returns within seconds with a picture of the page or a clear stop.
+
+- **Clearer handling of what is in the way.** Tooltips, suggestion lists and Chrome’s own small windows no longer stop page reads. When another app’s window or a macOS prompt blocks a step, MyChrome hands input back and names what is in the way, without its text.
+
+- **Site catalogs.** The new `site_flow` tool keeps a local list of a site’s filters and applies verified URL filters in one call, reporting how many results the site shows and how many were read. It replaces the MCP `routines` tool; the Website routines page is unchanged.
+
+After updating an existing checkout, rebuild the native helpers with `npm run build`. Full notes: [release notes](docs/release/CHANGELOG.md).
 
 ## Get started
 

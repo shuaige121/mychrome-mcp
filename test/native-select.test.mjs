@@ -7,12 +7,14 @@ import vm from 'node:vm';
 import { JSDOM } from 'jsdom';
 import { pageScript, BridgeError } from '../src/bridge.js';
 import { viewportOrigin, toScreen, rectToScreenRect } from '../src/coords.js';
+import * as RECEIPT from '../src/receipt.js';   // TRIM1: the refusal renderer persist / callToolInner call
+import { displayOffStubs } from './page-event-test-stubs.mjs';
 
 const source = await fs.readFile(new URL('../src/index.js', import.meta.url), 'utf8');
 function productionFunction(name) {
   const start = source.search(new RegExp(`(?:async )?function ${name}\\(`));
   if (start < 0) return '';
-  return (name === 'callToolInner' ? 'function noticeTerminalRefusal() {}\n' : '') +  source.slice(start, source.indexOf('\n}', start) + 2);
+  return (name === 'callToolInner' ? 'function noticeTerminalRefusal() {}\nasync function withCurrentPage(_name, args) { return args; }\n' : '') +  source.slice(start, source.indexOf('\n}', start) + 2);
 }
 let passed = 0, failed = 0;
 async function check(name, fn) {
@@ -43,7 +45,7 @@ function harness(html = '<select id="sel"><option>A</option><option>B</option></
     // FOCUS4 r1 A2: tab and ordinary escape read the page's focus only after AX shows no native menu open.
     axInput: async () => ({ ok: true, frontmost: true, windowMatches: true, nodeFound: true, menuOpen: false, menuState: 'closed', nativePopup: false }),
   };
-  const c = vm.createContext({
+  const c = vm.createContext({ ...displayOffStubs,
     B, BridgeError, Date, Number, String, Math, process: { pid: 12345, env: {} }, sleep: async () => {},
     newToken: () => 'native-select-test-observation',
     GEOMETRY_UNVERIFIED:new Set(), SHOTS: new Map([[7, { baseline:structuredClone(target), width: 1000, height: 800, rect: { x: 100, y: 60, w: 1000, h: 800 }, at: Date.now() }]]),
@@ -350,7 +352,7 @@ for (const code of ['select_failed', 'bad_select', 'use_select_option', 'chromec
       click: fail, selectOption: fail,
       noteOutcome: (ok, actual) => { assert.equal(ok, false); assert.equal(actual, error); calls.push('outcome'); },
       goneTabNote: (name, actual, failure) => { assert.equal(name, tool); assert.equal(actual, args); assert.equal(failure, error); return ''; },
-      setupHint: actual => { assert.equal(actual, code); return ''; },
+      setupHint: actual => { assert.equal(actual, code); return ''; }, RECEIPT,
     });
     // Load real legacy dependencies if present: an unwanted footer must fail on
     // the actual receipt, rather than merely on a missing VM variable.

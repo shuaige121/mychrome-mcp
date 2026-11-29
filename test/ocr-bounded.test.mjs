@@ -54,6 +54,8 @@ const notifications = [];
 idx.__notifyForTests({ send: text => notifications.push(text) });
 
 const call = async (name, args) => {
+  // BREAKER1: list_tabs is only a trigger here and fails in this fixture (no listing): never a repeat to refuse.
+  idx.__repeatBreakerForTests().clear();
   const r = await idx.callTool({ params: { name, arguments: args } }, {});
   return { r, text: r.content.filter(c => c.type === 'text').map(c => c.text).join('\n'), image: r.content.find(c => c.type === 'image') || null,
     isError: r.isError === true, code: r.structuredContent?.error?.code ?? null };

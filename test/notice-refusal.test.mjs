@@ -187,7 +187,7 @@ let sends = [], everything = [];
 // `sends` are NOTICE1's own; the pre-existing "AI 好像卡住了" note (a third failure in a row) shares the sender and is kept apart.
 function notifyStub(o = {}) {
   sends = []; everything = [];
-  idx.__notifyForTests({ send: (text, opts) => { everything.push({ text, opts }); if (text.startsWith('agent 想操作 Chrome') || text.startsWith('The AI tried to use Chrome')) { sends.push({ text, opts }); note('NOTIFY'); } },
+  idx.__notifyForTests({ send: (text, opts) => { everything.push({ text, opts }); if (text.startsWith('agent 没能操作 Chrome') || text.startsWith('The AI could not use Chrome')) { sends.push({ text, opts }); note('NOTIFY'); } },
     everyMs: o.everyMs ?? 60_000, enabled: o.enabled ?? true });
 }
 const closeAt = () => log.lastIndexOf('session close');
@@ -384,7 +384,7 @@ add('new', 'i18n-english', 'I18N1: with the UI language English (CHROME_BRIDGE_U
   assert.equal(r.error?.code, 'activate_unconfirmed', r.text);
   evidence.push(`i18n-english: ${sends[0]?.text}`);
   assert.equal(sends.length, 1, `dispatches: ${sends.length}`);
-  assert.equal(sends[0].text, 'The AI tried to use Chrome but could not: MyChrome tried to switch to Chrome, but “Terminal” is still in front. No click or key was sent. If it still does not switch, click the Chrome window once.');
+  assert.equal(sends[0].text, 'The AI could not use Chrome: “Terminal” is still in front (MyChrome tried to switch). No click or key was sent. If it still does not switch, click the Chrome window once.');
   assert.ok(log.indexOf('NOTIFY') > closeAt(), `the notice came before the release: ${log.join(' > ')}`);
   assert.match(r.text, /最前面/, 'the agent-facing receipt changed language');
   clean(sends[0].text, 'english');

@@ -1,6 +1,6 @@
 # Let Claude Code use your logged-in Chrome
 
-MyChrome lets Claude Code help on the Google Chrome page you're already using on your Apple Silicon Mac. Bring it into the task when needed, take over a step yourself, and explicitly tell it to continue afterward. Your pages, website sessions and task conversation stay part of the same workflow.
+MyChrome lets Claude Code help on the Google Chrome page you're already using on your Apple Silicon Mac. Bring it into the task when needed, take over a step yourself, and click Continue in MyChrome afterward. Your pages, website sessions and task conversation stay part of the same workflow.
 
 1. Follow the [getting-started guide](../getting-started.md) to install MyChrome and grant the requested permissions.
 2. Run `bash scripts/setup.sh --instructions` inside the checkout.
@@ -12,6 +12,6 @@ Claude Code supports MyChrome's browser tools and page handoff. In 0.15.0, a Cla
 
 You can also start a separate Claude Code conversation in MyChrome: click **New conversation** (top left of the MyChrome window, or ⌘N), select Claude Code, then choose an available model, supported reasoning effort and a working directory. The local Claude Code CLI must already be installed and logged in; model choices come from that CLI. The first task is optional. Conversations created this way support live text and direct replies in MyChrome, without importing an existing Claude Code conversation. [Conversation center](../conversation-center.md) (in Chinese).
 
-For a password or verification code, handle the step yourself and explicitly tell Claude to continue. It should reread the page and resume the same task. Press Esc twice quickly whenever you need to cancel active input.
+For a password or verification code, handle the step yourself, then click Continue in MyChrome or accept the continue dialog if Claude Code shows one. A reply in the chat alone does not count. Claude rereads the page and resumes the same task. Press Esc twice quickly whenever you need to cancel active input.
 
 Use MyChrome's **Operation settings** to choose input mode and pace. Optional experimental habit sampling can adapt later typing and mouse movement to your rhythm. [Input settings](../getting-started.md#your-input-pace).

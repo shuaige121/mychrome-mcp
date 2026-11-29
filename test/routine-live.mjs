@@ -61,8 +61,14 @@ async function main() {
   const stop = () => {
     if (stopping) return;
     stopping = true; abort.abort();
-    if (activeNonce && api) void api.callTool({ params: { name: 'routines', arguments: { action: 'stop', nonce: activeNonce } } }).catch(() => {});
+    if (activeNonce && api) void routinesQuery({ action: 'stop', nonce: activeNonce }).catch(() => {});
   };
+  // CATALOG1: the MCP routines tool is gone (site_flow took its place); routines go through the GUI's entry point
+  // (gui-ipc 'routine' → ROUTINES.query), the same runner and guarded input path, in the same reply shape.
+  async function routinesQuery(args) {
+    try { return { structuredContent: { result: await api.__routinesForTests().query(args) } }; }
+    catch (e) { return { isError: true, content: [{ type: 'text', text: String(e?.code ?? 'error') }], structuredContent: { error: { code: e?.code ?? 'error' } } }; }
+  }
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
   const deadline = setTimeout(stop, 180_000); deadline.unref();
   let stage = 'setup';
@@ -70,7 +76,8 @@ async function main() {
   async function call(name, args = {}, { cleanup = false } = {}) {
     if (abort.signal.aborted && !cleanup) throw failure('cancelled', name);
     const at = Date.now();
-    const result = await api.callTool({ params: { name, arguments: args } }, cleanup ? undefined : { signal: abort.signal });
+    const result = name === 'routines' ? await routinesQuery(args)
+      : await api.callTool({ params: { name, arguments: args } }, cleanup ? undefined : { signal: abort.signal });
     evidence.toolCalls.push({ tool: name, action: name === 'routines' ? args.action : undefined,
       ok: result?.isError !== true, at: new Date(at).toISOString(), ms: Date.now() - at });
     if (!result || result.isError) {

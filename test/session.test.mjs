@@ -622,8 +622,9 @@ await check('takeover: disable notifications before and during prime do not cont
     [false, false, 'end', undefined]);
 });
 
-await check('takeover: the system disabling the tap ends the hold and the action (not silently re-armed)', async () => {
+await check('takeover: the system disabling the tap ends the hold and the action when arming it again does not take (TAKE8: re-armed otherwise, test/take8.test.mjs)', async () => {
   const s = await open('tk8', { takeover: true });
+  await s.send({ op: '_fake', rearm: false });
   const d = await s.send({ op: '_inject', kind: 'tapDisabled' });
   assert.deepEqual([d.takeover.active, d.takeover.aborted, d.takeover.abortedBy], [false, true, 'tap_disabled']);
   assert.equal(d.takeover.tapDiagnostic.reason, 'timeout');
@@ -635,8 +636,9 @@ await check('takeover: the system disabling the tap ends the hold and the action
   await s.end();
 });
 
-await check('takeover: user-requested tap disable is distinguished from a timeout without re-arming', async () => {
+await check('takeover: user-requested tap disable is distinguished from a timeout when re-arming does not take', async () => {
   const s = await open('tk-disable-user', { takeover: true });
+  await s.send({ op: '_fake', rearm: false });
   const d = await s.send({ op: '_inject', kind: 'tapDisabled', reason: 'user_input' });
   assert.equal(d.takeover.tapDiagnostic.reason, 'user_input');
   assert.equal(d.takeover.active, false);
@@ -648,6 +650,7 @@ await check('takeover: user-requested tap disable is distinguished from a timeou
 
 await check('takeover: notifications after a lost hold preserve the first failure through end', async () => {
   const s = await open('tk-disable-released', { takeover: true });
+  await s.send({ op: '_fake', rearm: false });   // TAKE8: the hold is lost only when arming the tap again does not take
   const first = await s.send({ op: '_inject', kind: 'tapDisabled' });
   assert.equal(first.takeover.tapDiagnostic.reason, 'timeout');
   const later = await s.send({ op: '_inject', kind: 'tapDisabled', reason: 'user_input' });

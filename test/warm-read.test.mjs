@@ -37,7 +37,7 @@ function unique(text, needle) {
 const PROTECTED = [['open', 'https://example.invalid/'], ['newwindow', 'https://example.invalid/'], ['move', '1', '0,0,800,600'],
   ['close', '5'], ['select', '5'], ['activate', '--tab', '5'], ['restore', '9'], ['dialog', '--press', 'OK'], ['dialog', '--text', 'fixture']];
 const NOT_DECLARED = [['dialog'], ['dialog', '--pid', '4242'], ['axinput', '4242', '--window', '5', '--focus'],
-  ['axcontent', '4242', '--window', '5'], ['axmenustate'], ['pick'], ['axwindows', '1'], ['windowmatch'],
+  ['axcontent', '4242', '--window', '5'], ['axmenustate'], ['pick'], ['axwindows', '1'], ['windowmatch'], ['windowprofiles', '--pid', '4242'],
   ['eval', '/fixture.js', '--pid', '4242'], ['info', '--pid', '4242'], ['bogus']];
 
 const fnSource = prefix => { const at = unique(swift, prefix); return swift.slice(at, swift.indexOf('\n}', at) + 2); };
@@ -105,6 +105,7 @@ struct NativeInputProbeError: Error { let code: String; let message: String; var
 func nativePageContent(pid: pid_t, expectedWindow: Int) throws -> [String: Any] { qa("probe:content"); return ["ok": true, "qaContent": Int(pid)] }
 func nativeInputProbe(pid: pid_t, expectedWindow: Int, point: CGPoint?) throws -> [String: Any] { qa("probe:input"); return ["ok": true, "qaInput": Int(pid)] }
 func nativeDialogCommand(_ args: [String]) -> Never { qa("probe:dialog"); emit(["ok": true, "qaDialog": args.count]) }
+func windowProfilesCommand(_ args: [String]) -> Never { qa("probe:windowprofiles"); emit(["ok": true, "qaWindowProfiles": args.count]) }
 `;
 const tail = String.raw`
 qa("command_phase")

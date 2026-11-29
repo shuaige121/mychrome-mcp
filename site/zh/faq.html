@@ -30,7 +30,7 @@
   "@type": "SoftwareApplication",
   "@id": "https://shuaige121.github.io/mychrome-mcp/#mychrome",
   "name": "MyChrome",
-  "description": "MyChrome 是本机运行的 MCP server，带原生 macOS app。它让 Codex、Claude Code 和其他本机 stdio MCP 客户端在你正在使用的 Google Chrome 中操作，沿用现有标签页、已登录账号及真实鼠标和键盘。",
+  "description": "MyChrome 是本机运行的 MCP server，带原生 macOS app。它让 Codex、Claude Code 和其他本机 stdio MCP 客户端在你正在使用的 Google Chrome 中操作，沿用现有标签页和已登录账号，默认使用真实鼠标和键盘。",
   "operatingSystem": "macOS 13 or later (Apple Silicon)",
   "softwareRequirements": "Google Chrome in /Applications; native arm64 Node.js 24+ recommended, 20.19+ or 22.13+ supported; Git; Xcode Command Line Tools; local stdio MCP client",
   "license": "https://github.com/shuaige121/mychrome-mcp/blob/main/LICENSE",
@@ -48,7 +48,7 @@
       "name": "MyChrome 是什么？",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "MyChrome 是本机运行的 MCP server，带原生 macOS app。它让 Codex、Claude Code 和其他本机 stdio MCP 客户端在你正在使用的 Google Chrome 中操作，沿用现有标签页、已登录账号及真实鼠标和键盘。"
+        "text": "MyChrome 是本机运行的 MCP server，带原生 macOS app。它让 Codex、Claude Code 和其他本机 stdio MCP 客户端在你正在使用的 Google Chrome 中操作，沿用现有标签页和已登录账号，默认使用真实鼠标和键盘。"
       }
     },
     {
@@ -120,7 +120,7 @@
       "name": "输入密码或验证码后，怎样继续？",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "需要你填写的字段可以高亮，菜单栏提醒可以带你回到等待中的页面。处理完后，在原对话中明确说“继续”；助手应重新读取页面，再继续已授权任务。是否继续由助手遵守交接指令；MyChrome 不强制执行跨客户端的继续授权检查。"
+        "text": "需要你填写的字段可以高亮，菜单栏提醒可以带你回到等待中的页面。处理完后，在 MyChrome 的菜单栏面板或窗口中点“继续”；如果 AI 客户端弹出继续确认对话框，也可以在对话框中同意。在此之前，MyChrome 拒绝在该标签页输入；只在对话中回复不算。助手必须重新读取页面，才能继续已授权任务。"
       }
     },
     {
@@ -165,10 +165,10 @@
     },
     {
       "@type": "Question",
-      "name": "什么时候该用 MyChrome，什么时候该用其他浏览器工具？",
+      "name": "MyChrome 怎样打开网页？",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "MyChrome 的指令将公开页面优先交给 API 或 web fetch，将无需登录的 JavaScript 页面优先交给 headless Playwright。需要你自己的 Chrome、登录状态或共享视图时使用 MyChrome。网站限制不代表可以绕过：遇到 CAPTCHA 或机器人检查应停止并交接，遇到拒绝访问或限流应停止并报告。"
+        "text": "MyChrome 的指令要求助手用 open_tab 打开网页，每个页面怎样打开由 MyChrome 决定。默认设置下，每个页面都在你的 Chrome 中打开，并短暂接管鼠标和键盘。可选的后台浏览器默认关闭，开启后可在不占用屏幕、鼠标和键盘的情况下打开不在 MyChrome 网站名单上的页面。网站限制不代表可以绕过：遇到 CAPTCHA 或机器人检查应停止并交接，遇到拒绝访问或限流应停止并报告。"
       }
     }
   ]
@@ -186,10 +186,10 @@
       <div class="wrap doc-header">
         <p class="eyebrow">常见问题</p>
         <h1>关于 MyChrome，你可能想问的事。</h1>
-        <p class="intro">MyChrome 是本机运行的 MCP server，带原生 macOS app。它让 Codex、Claude Code 和其他本机 stdio MCP 客户端在你正在使用的 Google Chrome 中操作，沿用现有标签页、已登录账号及真实鼠标和键盘。</p>
+        <p class="intro">MyChrome 是本机运行的 MCP server，带原生 macOS app。它让 Codex、Claude Code 和其他本机 stdio MCP 客户端在你正在使用的 Google Chrome 中操作，沿用现有标签页和已登录账号，默认使用真实鼠标和键盘。</p>
       </div>
       <div class="wrap faq-layout">
-        <article class="prose"><h2 id="what-is-mychrome">MyChrome 是什么？</h2><p>MyChrome 是本机运行的 MCP server，带原生 macOS app。它让 Codex、Claude Code 和其他本机 stdio MCP 客户端在你正在使用的 Google Chrome 中操作，沿用现有标签页、已登录账号及真实鼠标和键盘。</p>
+        <article class="prose"><h2 id="what-is-mychrome">MyChrome 是什么？</h2><p>MyChrome 是本机运行的 MCP server，带原生 macOS app。它让 Codex、Claude Code 和其他本机 stdio MCP 客户端在你正在使用的 Google Chrome 中操作，沿用现有标签页和已登录账号，默认使用真实鼠标和键盘。</p>
 <h2 id="logged-in-chrome">如何让 Claude Code 使用我在 Mac 上已登录的 Chrome？</h2><p>使用 <code>bash scripts/setup.sh</code> 从源码安装 MyChrome，再运行 <code>bash scripts/setup.sh --instructions</code>，使用打印出的 Claude Code 连接命令。MyChrome 沿用 Google Chrome 中的现有标签页和已登录账号。<a href="getting-started.html">查看源码安装与权限指南</a>。</p>
 <h2 id="which-computers-and-clients-work">MyChrome 支持 Codex 吗？需要什么 Mac？</h2><p>Codex 和 Claude Code 均可使用浏览器工具；其他本机 stdio MCP 客户端可使用打印出的路径连接。需要 Apple Silicon Mac、macOS 13+、安装在 <code>/Applications</code> 的 Google Chrome、原生 arm64 Node.js（推荐 24+，也支持 20.19+ 和 22.13+）、Git 及 Xcode Command Line Tools。不支持 Intel Mac、Rosetta Node、Windows、Linux 或其他浏览器。MyChrome 在它所控制的 Chrome 所在的 Mac 上运行。</p>
 <h2 id="can-it-use-my-existing-login">需要 Chrome 扩展或另一个浏览器 profile 吗？</h2><p>不需要 Chrome 扩展、远程调试端口或单独的浏览器 profile。MyChrome 使用现有的 Google Chrome，通过 Chrome 的“允许来自 Apple 事件的 JavaScript”设置读取页面。</p>
@@ -198,13 +198,13 @@
 <h2 id="is-the-app-in-english">MyChrome 有英文界面吗？</h2><p>0.15.0 中，MyChrome 的窗口和通知跟随 Mac 的语言（英文或中文），也可在菜单栏面板的设置中选择界面语言，或设置 <code>CHROME_BRIDGE_UI_LANG=en|zh</code>。面向助手的工具文字不变。</p>
 <h2 id="does-it-work-on-every-website">MyChrome 能在所有网站使用吗？</h2><p>不保证任何流程一定成功，兼容性取决于网站、账号权限和当前页面。本站提及平台的请求只是示例，不是已经验证的案例。</p>
 <h2 id="captcha">MyChrome 能解决 CAPTCHA 或绕过访问限制吗？</h2><p>不能。遇到 CAPTCHA 或机器人检查时，MyChrome 停止并交给你处理。遇到拒绝访问或限流，助手应停止并报告限制，不应重试或换工具绕过。</p>
-<h2 id="continue-after-handoff">输入密码或验证码后，怎样继续？</h2><p>需要你填写的字段可以高亮，菜单栏提醒可以带你回到等待中的页面。处理完后，在原对话中明确说“继续”；助手应重新读取页面，再继续已授权任务。是否继续由助手遵守交接指令；MyChrome 不强制执行跨客户端的继续授权检查。</p>
+<h2 id="continue-after-handoff">输入密码或验证码后，怎样继续？</h2><p>需要你填写的字段可以高亮，菜单栏提醒可以带你回到等待中的页面。处理完后，在 MyChrome 的菜单栏面板或窗口中点“继续”；如果 AI 客户端弹出继续确认对话框，也可以在对话框中同意。在此之前，MyChrome 拒绝在该标签页输入；只在对话中回复不算。助手必须重新读取页面，才能继续已授权任务。</p>
 <h2 id="how-do-i-stop-it">怎样停止 MyChrome 并取回鼠标？</h2><p>在 0.8 秒内连按两次 Esc，可停止当前 agent 并取回鼠标和键盘；再次接管需要新的指令。停止不会撤销已经发送的操作。暂停控件可阻止所有连接继续输入。接管期间，普通实体输入会被拦截；接管卡片显示 agent、任务、步骤清单、剩余时间和速度。多个 agent 的实体操作共用一套键鼠并排队执行，页面读取可以并行。</p>
 <h2 id="personal-rhythm">可以设置打字速度并使用我的输入习惯吗？</h2><p>输入方式可跟随任务、逐字输入或粘贴，打字、指针和滚动速度可设为 0.5× 至 3×。中文或逐字模式无法输入的文字请用粘贴。可选的个人输入习惯采样仍属实验功能：采样 3 分钟，为后续输入提供时间统计，样本不足的值保留默认设置。可以关闭、重新采样或删除。只保存本机统计摘要，不保存按键、输入文字、屏幕坐标、窗口或 app 名称、截图；原始事件不写入磁盘。它不是行为克隆，也不保证网站接受自动化。</p>
 <h2 id="what-stays-on-my-mac">我的页面内容会一直留在 Mac 上吗？</h2><p>MyChrome 在本机运行，截图和文字识别通过 Mac 上的 Apple Vision 处理。经 MCP 返回的页面内容会交给 AI 客户端，并受该客户端设置约束。网站流程的本机操作元数据记录默认开启，可以关闭；输入和选择的值不会保存为重放默认值。本机记录和流程元数据可能反映你使用的网站，请妥善保管运行记录。</p>
 <h2 id="what-are-website-routines">可以重放已保存的网站流程吗？</h2><p>已保存的流程可在你选定的标签页使用新值重放，步骤之间不调用模型；页面或目标不再匹配时会停止。流程完成不代表业务目标已经达成。</p>
 <h2 id="is-it-free">MyChrome 使用什么许可证？谁提供模型访问？</h2><p>MyChrome 根据 <a href="https://github.com/shuaige121/mychrome-mcp/blob/main/LICENSE">MIT License</a> 开源，通过源码安装，尚未发布到 npm。模型访问由 AI 客户端自己的账号提供，可能产生该客户端的费用或订阅费用。</p>
-<h2 id="should-i-use-it-for-every-page">什么时候该用 MyChrome，什么时候该用其他浏览器工具？</h2><p>MyChrome 的指令将公开页面优先交给 API 或 web fetch，将无需登录的 JavaScript 页面优先交给 headless Playwright。需要你自己的 Chrome、登录状态或共享视图时使用 MyChrome。网站限制不代表可以绕过：遇到 CAPTCHA 或机器人检查应停止并交接，遇到拒绝访问或限流应停止并报告。</p></article>
+<h2 id="should-i-use-it-for-every-page">MyChrome 怎样打开网页？</h2><p>MyChrome 的指令要求助手用 open_tab 打开网页，每个页面怎样打开由 MyChrome 决定。默认设置下，每个页面都在你的 Chrome 中打开，并短暂接管鼠标和键盘。可选的后台浏览器默认关闭，开启后可在不占用屏幕、鼠标和键盘的情况下打开不在 MyChrome 网站名单上的页面。网站限制不代表可以绕过：遇到 CAPTCHA 或机器人检查应停止并交接，遇到拒绝访问或限流应停止并报告。</p></article>
         <aside class="help-note">
           <h2>准备开始？</h2>
           <p>接上你正在使用的 Chrome，从手头的事开始。</p>

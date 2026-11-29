@@ -36,9 +36,10 @@ await t('started through a link the way npm installs the bin: the server answers
   fs.symlinkSync(INDEX, link);
   const viaNode = stdioCheck(process.execPath, link);
   assert.equal(viaNode.error, null, JSON.stringify(viaNode));
-  assert.equal(viaNode.tools, 19, JSON.stringify(viaNode));
+  assert.equal(viaNode.tools, 19, JSON.stringify(viaNode));   // TIER1: site_route retired (ROUTE9 made it 20)
   assert.ok(viaNode.names.includes('page_event_ack'));
-  assert.ok(viaNode.names.includes('routines'));
+  assert.ok(viaNode.names.includes('site_flow'));   // CATALOG1: in the place of the MCP routines tool
+  assert.equal(viaNode.names.includes('routines'), false);
   const direct = stdioCheck(process.execPath, INDEX);
   assert.deepEqual(viaNode.names, direct.names);
 });
@@ -94,7 +95,7 @@ await t('every helper is built for the same explicit macOS target (the minimum t
 await t('terminal helper and focused round 2 regressions are included exactly once in the release', async () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'docs/release/release-manifest.json'), 'utf8'));
   for (const file of ['test/harness-terminal-race.test.mjs', 'test/native-ownership-round2.test.mjs', 'test/native-round2.test.mjs']) {
-    assert.equal(pkg.scripts.test.split(' && ').filter(x => x === `node ${file}`).length, 1, file);
+    assert.equal([...pkg.scripts.test.matchAll(/(?:^|\s)node (test\/\S+)/g)].filter(m => m[1] === file).length, 1, file);
     assert.equal(manifest.files.filter(x => x === file).length, 1, file);
   }
   assert.equal(manifest.files.filter(x => x === 'test/harness-terminal.mjs').length, 1);

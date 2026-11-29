@@ -128,7 +128,7 @@ async function untouched(clientName, env, expected) {
   try {
     await sleep(50);
     real.appendFileSync(transcript, say(`${SENTINEL} must not be read (${expected})`));
-    const reply = await call(client, 'task_plan', { task: `Gate ${expected}`, steps: ['one'] });
+    const reply = await call(client, 'task_plan', { task: `Gate ${expected}`, steps: ['one'], return_focus: 'origin' });
     assert.match(reply, /已就绪/);
     await sleep(1200);
     assert.equal(feed().feedReason, expected);
@@ -176,7 +176,7 @@ await check('N1 binding without a call (default on): the source is connected rig
 });
 
 await check('N2 sidebar: task_plan subscribes to the same source and shows assistant prose only', async () => {
-  const reply = await call(client, 'task_plan', { task: 'Live task', steps: ['read'] });
+  const reply = await call(client, 'task_plan', { task: 'Live task', steps: ['read'], return_focus: 'origin' });
   assert.match(reply, /侧栏已连接本会话（只读镜像）/);
   assert.equal(feed().feedSource, 'claude');
   assert.equal(feed().feedStatus, 'connected');
@@ -196,7 +196,7 @@ await check('G10 lifetime: done:true ends only the sidebar subscription; the sou
 });
 
 await check('N12 surfaces: the sentinel is in no tool result, transport message, file, write or stdio', async () => {
-  const reply = await call(client, 'task_plan', { task: 'Live task again', steps: ['read'] });
+  const reply = await call(client, 'task_plan', { task: 'Live task again', steps: ['read'], return_focus: 'origin' });
   assert.doesNotMatch(reply, new RegExp(SENTINEL));
   for (const text of [...results, ...wire]) assert.doesNotMatch(text, new RegExp(SENTINEL));
   assert.deepEqual(leaks, []);
@@ -233,7 +233,7 @@ const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
 await idx.__connectForTests(serverSide);
 const client = new Client({ name: 'claude-code', version: 'b3' }, { capabilities: {} });
 await client.connect(clientSide);
-await client.callTool({ name: 'task_plan', arguments: { task: 'Isolated task' } });
+await client.callTool({ name: 'task_plan', arguments: { task: 'Isolated task', return_focus: 'origin' } });
 fixture = true; fs.appendFileSync(transcript, record); fixture = false;
 await new Promise(resolve => setTimeout(resolve, 1300));
 const snap = idx.__claudeSourceForTests();

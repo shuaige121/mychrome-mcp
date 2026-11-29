@@ -50,10 +50,10 @@
  * the same guarded native close's definitive receipt and unchanged registry.
  */
 import { mkdir, readdir, readFile, writeFile, rename, rm, stat, open, link } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync, renameSync, rmSync, mkdirSync, openSync, fstatSync, statSync, closeSync, existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { LOCK_DIR, STALE_MS } from './lock.js';
+import { LOCK_DIR, STALE_MS, tryInputLock } from './lock.js';
 import * as S from './settings.js';
 
 const CACHE = path.join(os.homedir(), 'Library', 'Caches', 'chrome-bridge-mcp');
@@ -71,6 +71,12 @@ const CLOSE_POLL_MS = 250;
 // Only closeAgentTab can attach this same-call observer capability. Generic
 // callbacks (including sweep) cannot promote a closed-shaped return value.
 const HELD_CLOSE_OBSERVER = Symbol('heldCloseObserver');
+// SWEEP1: only sweepTabs can attach the sweep's close (one tab, its gate, its reservation). A close request is
+// written only before SWEEP_PREPARE_MS from the reservation; after it the gate is sealed and nothing is sent. An
+// entered request gets SWEEP_SETTLE_MS more for its receipt before the confirmation reads Chrome.
+const SWEEP_CLOSE = Symbol('sweepClose');
+export const SWEEP_PREPARE_MS = 20_000;
+export const SWEEP_SETTLE_MS = 10_000;
 
 const file = (id) => path.join(TAB_DIR, `${id}.json`);
 const popupFile = (id) => path.join(TAB_DIR, `${id}.popup.json`);
@@ -101,7 +107,8 @@ let TMP_SEQ = 0;
 async function put(rec) {
   await mkdir(TAB_DIR, { recursive: true });
   const tmp = `${recFile(rec)}.${process.pid}.${++TMP_SEQ}.tmp`;   // two writes in one process never share it
-  const { handoffRead, handoffKeepUntil, handoffPending, ...stored } = rec;   // read from the hand-off file, never stored here
+  // Read from the hand-off and input flag files, never stored here.
+  const { handoffRead, handoffKeepUntil, handoffPending, agentInput, agentInputKind, ...stored } = rec;
   await writeFile(tmp, JSON.stringify(stored));
   await rename(tmp, recFile(rec));
 }
@@ -160,11 +167,14 @@ export function handoffHold(rec, now) {
 }
 
 async function withFlags(rec) {
-  const [taken, blocked, handoff] = await Promise.all([readFlag(rec.tabId, 'taken'), readFlag(rec.tabId, 'blocked'), readHandoff(rec.tabId)]);
+  const [taken, blocked, handoff, input] = await Promise.all([readFlag(rec.tabId, 'taken'), readFlag(rec.tabId, 'blocked'), readHandoff(rec.tabId),
+    readFlag(rec.tabId, 'input')]);
   const out = { ...rec };
-  // Only the hand-off file speaks for a hand-off: a copy a record write carried along is dropped.
-  delete out.handoffRead; delete out.handoffKeepUntil; delete out.handoffPending;
+  // Only the hand-off file speaks for a hand-off, only the input flag for agent input: a copy a record write carried is dropped.
+  delete out.handoffRead; delete out.handoffKeepUntil; delete out.handoffPending; delete out.agentInput; delete out.agentInputKind;
   if (handoff) out.handoffRead = handoff;
+  // SWEEP1 r0: an input flag that cannot be read still counts (unknown -> not closed).
+  if (input) Object.assign(out, { agentInput: true, agentInputKind: AGENT_INPUT_KINDS.has(input.kind) ? input.kind : 'unknown' });
   if (taken) Object.assign(out, { takenOver: true, takenOverWhy: taken.why ?? out.takenOverWhy ?? null, takenOverAt: taken.at ?? out.takenOverAt ?? null });
   if (blocked) Object.assign(out, { closeBlocked: true, closeBlockedAt: blocked.at ?? out.closeBlockedAt ?? null });
   return out;
@@ -183,9 +193,72 @@ export function sameUrl(a, b) {
  */
 export const OWNER_PID = Number(process.env.CHROME_BRIDGE_LAUNCHER_PID) || process.pid;
 
+/*
+ * SWEEP1: what each server process (worker) of a session is doing, for every server's sweep:
+ *   <TAB_DIR>-activity/<ownerPid>.<workerPid>.json  { ownerPid, workerPid, busy (calls under way), plan (an open
+ *   task_plan or a held job), at }
+ * src/index.js writes it synchronously when a call starts, when it ends (after that call's lastUsed touch) and when its
+ * plan or hold changes; the worker removes it when it exits. Beside the registry, not in it: the registry's directory
+ * holds only record and flag files. ownerActivity reads it; a sweep reads it before the registry at the send boundary.
+ */
+const ACTIVITY_DIR = `${TAB_DIR}-activity`;
+const LOCAL_ACTIVITY = { busy: 0, plan: false };
+const activityFile = () => path.join(ACTIVITY_DIR, `${OWNER_PID}.${process.pid}.json`);
+
+/** This worker's activity (src/index.js). persist false: memory only (an imported module, e.g. a test without isolation). */
+export function noteOwnerActivity({ busy = 0, plan = false, persist = true } = {}) {
+  LOCAL_ACTIVITY.busy = Number.isSafeInteger(busy) && busy > 0 ? busy : 0;
+  LOCAL_ACTIVITY.plan = plan === true;
+  if (!persist) return;
+  const f = activityFile();
+  try {
+    mkdirSync(ACTIVITY_DIR, { recursive: true });
+    const tmp = `${f}.${++TMP_SEQ}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ ownerPid: OWNER_PID, workerPid: process.pid, ...LOCAL_ACTIVITY, at: Date.now() }));
+    renameSync(tmp, f);
+  } catch {
+    // A record that could not be written must not stay behind looking idle: without it other servers defer (unknown).
+    try { rmSync(f, { force: true }); } catch {}
+  }
+}
+
+/** The worker exits: its record goes (a record of a dead worker is ignored anyway). */
+export function clearOwnerActivity() { try { rmSync(activityFile(), { force: true }); } catch {} }
+
+/**
+ * Is an owner (a session: ownerPid as in the registry) doing anything? Synchronous, so the send boundary reads it
+ * with no await. 'active': a live worker has a call under way or an open plan/hold; 'unknown': a live worker's record
+ * cannot be read, or the owner is alive with no live worker record (an older build, or one not yet written);
+ * 'idle' otherwise. This worker's own state comes from memory.
+ */
+export function ownerActivity(ownerPid, { isAlive = alive } = {}) {
+  const owner = Number(ownerPid);
+  if (!Number.isSafeInteger(owner) || owner <= 0) return 'unknown';
+  let names;
+  try { names = readdirSync(ACTIVITY_DIR); } catch (e) { if (e.code !== 'ENOENT') return 'unknown'; names = []; }
+  let live = 0, active = false, unknown = false;
+  if (owner === OWNER_PID) { live++; active = LOCAL_ACTIVITY.busy > 0 || LOCAL_ACTIVITY.plan; }
+  for (const n of names) {
+    const m = /^(\d+)\.(\d+)\.json$/.exec(n);
+    if (!m || Number(m[1]) !== owner) continue;
+    const worker = Number(m[2]);
+    if (owner === OWNER_PID && worker === process.pid) continue;
+    if (!isAlive(worker)) continue;   // a worker that is gone has no call under way
+    live++;
+    try {
+      const a = JSON.parse(readFileSync(path.join(ACTIVITY_DIR, n), 'utf8'));
+      if (!a || a.ownerPid !== owner || a.workerPid !== worker || !Number.isSafeInteger(a.busy) || a.busy < 0 || typeof a.plan !== 'boolean') unknown = true;
+      else if (a.busy > 0 || a.plan) active = true;
+    } catch { unknown = true; }   // r1 (A3): gone after enumeration (an exit, a failed publication's cleanup) is unknown too
+  }
+  if (active) return 'active';
+  if (unknown) return 'unknown';
+  return live || !isAlive(owner) ? 'idle' : 'unknown';
+}
+
 const newRecord = (tabId, url, { windowId = null, now = Date.now(), ownerPid = OWNER_PID, agentName = null, openedFrom = null }) => ({
   tabId: Number(tabId), ownerPid, windowId: windowId == null ? null : Number(windowId),
-  expectedUrl: url, openedAt: now, lastUsed: now, agentDoneAt: now, takenOver: false, closeBlocked: false,
+  expectedUrl: url, openedAt: now, lastUsed: now, agentDoneAt: now, takenOver: false, closeBlocked: false, inputTracked: true,
   ...(agentName ? { agentName: String(agentName) } : {}), ...(openedFrom != null ? { openedFrom: Number(openedFrom) } : {})
 });
 
@@ -305,6 +378,55 @@ function readHeldCloseRecordSync(tabId) {
   return rec;
 }
 
+/** SWEEP1: readHandoff, synchronously (the same three readings). */
+function readHandoffSync(tabId) {
+  const f = handoffFile(tabId);
+  const uncertain = () => { try { return { ok: false, mtimeMs: statSync(f).mtimeMs }; } catch { return { ok: false, mtimeMs: null }; } };
+  let fd;
+  try { fd = openSync(f, 'r'); } catch (e) { return e.code === 'ENOENT' ? null : uncertain(); }
+  try {
+    const { mtimeMs } = fstatSync(fd);
+    let h = null;
+    try { h = JSON.parse(readFileSync(fd, 'utf8')); } catch {}
+    return h && typeof h === 'object' && !Array.isArray(h)
+      ? { ok: true, keepUntil: h.keepUntil, at: h.at, pending: h.pending === true, mtimeMs } : { ok: false, mtimeMs };
+  } catch { return uncertain(); } finally { try { closeSync(fd); } catch {} }
+}
+
+/** SWEEP1: the record as withFlags gives it (flags, hand-off), read synchronously for the sweep's send boundary.
+ * null: no record; undefined: something could not be read (unknown). */
+function readSweepRecordSync(tabId) {
+  let rec = null;
+  for (const f of [file(tabId), protectedFile(tabId), popupFile(tabId)]) {
+    let raw;
+    try { raw = readFileSync(f, 'utf8'); } catch (e) { if (e.code === 'ENOENT') continue; return undefined; }
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+      rec = f === protectedFile(tabId) ? protectedRecord(parsed) : parsed;
+    } catch { return undefined; }
+    break;
+  }
+  if (!rec) return null;
+  const out = { ...rec };
+  delete out.handoffRead; delete out.handoffKeepUntil; delete out.handoffPending; delete out.agentInput; delete out.agentInputKind;
+  for (const [flag, key] of [['taken', 'takenOver'], ['blocked', 'closeBlocked'], ['input', 'agentInput']]) {
+    try { readFileSync(flagFile(tabId, flag), 'utf8'); out[key] = true; } catch (e) { if (e.code !== 'ENOENT') return undefined; }
+  }
+  const h = readHandoffSync(tabId);
+  if (h) out.handoffRead = h;
+  return out;
+}
+
+/** SWEEP1: the record a sweep selected is the one at its send boundary: same registration, same last use and agent
+ * navigation, no flag. Anything an agent or the user did on it since moves one of these. */
+const SWEEP_SAME = ['tabId', 'ownerPid', 'openedAt', 'windowId', 'expectedUrl', 'lastUsed', 'agentDoneAt'];
+function sameSweepRecord(a, b) {
+  return !!a && !!b && SWEEP_SAME.every(k => a[k] === b[k]) && !!a.popup === !!b.popup && !!a.protected === !!b.protected &&
+    !!a.ownershipUncertain === !!b.ownershipUncertain && !a.takenOver && !b.takenOver && !a.closeBlocked && !b.closeBlocked &&
+    a.ownershipObservation?.token === b.ownershipObservation?.token;
+}
+
 /**
  * A wait_for_user hand-off on an agent tab started, resumed, or ended: lastUsed moves, and the shared
  * hand-off file keeps the tab from any server's sweep (idle, session end, owner gone: decideSweep) while it
@@ -343,7 +465,31 @@ export async function noteAgentNavigation(tabId, url, now = Date.now()) {
   const { agentNavUntil, ...rest } = rec;
   const next = { ...rest, expectedUrl: url, lastUsed: now };
   await put(next);
+  // SWEEP1 r0: the agent's record followed the tab to another document: what was typed there is gone with it. The same
+  // document (unchanged URL, or only its fragment) keeps the flag, as does an unknown previous URL.
+  const doc = u => { try { const x = new URL(u); x.hash = ''; return x.href; } catch { return null; } };
+  if (doc(rec.expectedUrl) != null && doc(url) != null && doc(rec.expectedUrl) !== doc(url)) await rm(flagFile(tabId, 'input'), { force: true });
   return next;
+}
+
+/**
+ * SWEEP1 r0: the agent sent input that may leave unsaved state on the page (and gives it the user activation Chrome needs
+ * before a page may ask "Leave site?"): keys (type_text, press_key, select_option's type-ahead), Return, paste, a file
+ * chosen (upload_file), a click on a form field (input, textarea, select, contenteditable) or on something unknown
+ * (click_at, a field hand-off's focus click). Not a click on a link or button, a scroll or a hover. Create-only
+ * <tabId>.input.json, written synchronously before the input request is issued; a sweep never closes such a tab
+ * (decideSweep) until noteAgentNavigation clears it. Registered agent tabs only.
+ * @returns {boolean} the flag is set now
+ */
+export const AGENT_INPUT_KINDS = new Set(['key', 'enter', 'paste', 'upload', 'field_focus', 'click']);
+export function markAgentInput(tabId, kind) {
+  const id = Number(tabId);
+  if (!Number.isSafeInteger(id) || id <= 0 || !AGENT_INPUT_KINDS.has(kind)) return false;
+  if (![file(id), protectedFile(id), popupFile(id)].some(f => existsSync(f))) return false;
+  try {
+    writeFileSync(flagFile(id, 'input'), JSON.stringify({ kind, at: Date.now(), ownerPid: OWNER_PID }), { flag: 'wx' });
+    return true;
+  } catch (e) { return e.code === 'EEXIST'; }
 }
 
 /** Persist takeover (sticky; the first reason is kept). */
@@ -363,7 +509,8 @@ export async function markCloseBlocked(tabId, now = Date.now()) {
 }
 
 export async function forgetTab(tabId) {
-  await Promise.all([file(tabId), popupFile(tabId), protectedFile(tabId), flagFile(tabId, 'taken'), flagFile(tabId, 'blocked'), handoffFile(tabId)]
+  await Promise.all([file(tabId), popupFile(tabId), protectedFile(tabId), flagFile(tabId, 'taken'), flagFile(tabId, 'blocked'),
+    flagFile(tabId, 'input'), handoffFile(tabId)]
     .map(f => rm(f, { force: true })));
 }
 
@@ -424,6 +571,7 @@ export function frontActiveTabId(list) {
  *                   (sweep only; see observeUserTab), or null
  * @returns {{rec, changed:boolean, why:string|null}}
  *          why: moved_window | url_changed | user_viewing. Never changes expectedUrl.
+ *          Every reason a close_tab refusal can carry (takeoverWhy on its row and receipt) is in S.TAKEOVER_WHY.
  */
 export function checkTakeover(rec, liveTab, { userTabId = null } = {}) {
   if (!rec || !liveTab) return { rec, changed: false, why: null };
@@ -470,14 +618,19 @@ function closeRecordVerdict(rec) {
  * @param existing  Set of tab ids that still exist in Chrome
  * @param onScreen  tab id the user is looking at, or null — never closed
  * @param opts.exitingPid  close everything this pid owns (its session ended)
+ * @param opts.activity  (ownerPid) -> 'idle'|'active'|'unknown' (ownerActivity; sweepTabs always passes it): a tab
+ *                       whose owner is not known idle is not closed, whatever the reason
  * @returns {{close: object[], drop: object[]}}  drop = gone already, just unregister
  */
-export function decideSweep(recs, existing, onScreen, { now = Date.now(), ttlMs = tabTtlMs(), exitingPid = null, isAlive = alive } = {}) {
+export function decideSweep(recs, existing, onScreen, { now = Date.now(), ttlMs = tabTtlMs(), exitingPid = null, isAlive = alive, activity = null } = {}) {
   const close = [], drop = [];
   for (const r of recs) {
     if (!existing.has(Number(r.tabId))) { drop.push(r); continue; }
     // A popup an agent's click opened is never closed by a sweep: only by its owner's close_tab.
     if (r.takenOver || r.closeBlocked || r.popup || r.protected) continue;
+    // SWEEP1 r0: the agent typed, selected, pressed keys or clicked a field on this page (markAgentInput): it may ask
+    // "Leave site?" when closed. Kept until a navigation the agent's record follows clears the flag.
+    if (r.agentInput) continue;
     if (onScreen != null && Number(r.tabId) === Number(onScreen)) continue;
     // A hand-off to the user (any server's <tabId>.handoff.json) pending on it, or ended less than
     // HANDOFF_GRACE_MS ago: no sweep closes it, whatever the reason. The protection is finite (handoffHold: at most
@@ -485,6 +638,9 @@ export function decideSweep(recs, existing, onScreen, { now = Date.now(), ttlMs 
     // idle rule alone: the session's end or its owner going is no reason, as that may have come during the hand-off.
     const hold = handoffHold(r, now);
     if (hold && (hold.skip || hold.until > now)) continue;
+    // SWEEP1: an owner with a call under way (a long one may have touched the tab only at its start: 11-05 08:42) or an
+    // open task_plan, in any of its server processes, or whose activity cannot be read: its tab is not idle.
+    if (activity && activity(r.ownerPid) !== 'idle') continue;
     const idle = now - r.lastUsed > ttlMs ? 'idle' : null;
     const reason = hold ? idle
       : exitingPid != null && r.ownerPid === exitingPid ? 'session_end'
@@ -567,11 +723,14 @@ let BRIDGE_FOR_TESTS = null;
 export function __setBridgeForTests(b) { BRIDGE_FOR_TESTS = b; }
 
 /** cold: a sweep (timer, startup, session end) reads Chrome without the warm helper pool, so a
- * session nobody uses neither starts, refills nor keeps alive warm helpers. */
+ * session nobody uses neither starts, refills nor keeps alive warm helpers. A generic caller still has no native
+ * Session (nativeSessionAvailable:false); only a sweep gets sweepClose, the monitored non-takeover close
+ * (bridge.js sweepCloseTab), and only sweepTabs can hand it to closeAndConfirm (SWEEP_CLOSE). */
 async function defaultDeps({ cold = false } = {}) {
   const b = BRIDGE_FOR_TESTS || await import('./bridge.js');
   return { listTabs: cold ? () => b.listTabs({ cold: true }) : b.listTabs, closeTab: b.closeTab,
-    nativeSessionAvailable: false, clickedSince: (t0) => clickedSince(b.cgevent, t0) };
+    nativeSessionAvailable: false, clickedSince: (t0) => clickedSince(b.cgevent, t0),
+    ...(cold && typeof b.sweepCloseTab === 'function' ? { sweepClose: (target, hooks) => b.sweepCloseTab(target, hooks) } : {}) };
 }
 
 /** Did a mouse button go down after t0 (epoch ms)? Unknown stays unknown: it may prevent a
@@ -665,10 +824,11 @@ export async function checkTabBeforeUse(tabId, liveTab, now = Date.now()) {
  */
 export async function closeAndConfirm(tabIds, { listTabs, closeTab, sleep = realSleep, clock = Date.now,
   confirmMs = CLOSE_CONFIRM_MS, pollMs = CLOSE_POLL_MS, expectedRecords = null, canCloseRecord = null, nativeSessionAvailable = true,
-  [HELD_CLOSE_OBSERVER]: heldCloseObserver = null } = {}) {
+  [HELD_CLOSE_OBSERVER]: heldCloseObserver = null, [SWEEP_CLOSE]: sweepClose = null } = {}) {
   const ids = tabIds.map(Number);
   if (!ids.length) return { closed: [], blocked: [] };
-  if (!nativeSessionAvailable) return { closed: [], blocked: [],
+  // SWEEP1: the sweep's own close stands in for a native Session; never for more than its one tab or with the observer.
+  if ((!nativeSessionAvailable && !sweepClose) || (sweepClose && (ids.length !== 1 || heldCloseObserver))) return { closed: [], blocked: [],
     refused: ids.map(tabId => ({ tabId, ok: false, reason: 'native_session_required', inputDelivery: 'not_sent' })) };
   const t0 = clock();
   let closeEnteredAt = null, prepareSealed = false;
@@ -732,7 +892,10 @@ export async function closeAndConfirm(tabIds, { listTabs, closeTab, sleep = real
       return null;
     };
     try { requests.push(Promise.resolve(heldCloseObserver?.tabId === id
-      ? closeTab(id, beforeCloseEnqueue) : closeTab(id)).catch(refusedBeforeSend)); }
+      ? closeTab(id, beforeCloseEnqueue)
+      // SWEEP1: only a resolved send (a complete closed receipt) can make this an auto_close success.
+      : sweepClose ? sweepClose.send(id).then(v => { sweepClose.resolved = true; return v; })
+      : closeTab(id)).catch(refusedBeforeSend)); }
     catch (error) { refusedBeforeSend(error); }
   }
   const withRefusals = result => refused.length ? { ...result, refused: heldCloseObserver ? [...refused] : refused } : result;
@@ -755,8 +918,24 @@ export async function closeAndConfirm(tabIds, { listTabs, closeTab, sleep = real
       return withRefusals({ closed: [], blocked: [] });
     }
     confirmFrom = closeEnteredAt;
+  } else if (sweepClose) {
+    // SWEEP1: the reservation is held until this settles. Preparation that has not reached the close request by the
+    // gate's deadline is sealed out (it can never send later) and nothing was sent; an entered request is awaited
+    // for its receipt (bounded), then Chrome is read again from that moment.
+    const gate = sweepClose.gate;
+    let settled = false;
+    Promise.all(requests).finally(() => { settled = true; });
+    while (!settled && clock() < gate.deadline) await sleep(Math.min(pollMs, 50, Math.max(1, gate.deadline - clock())));
+    if (!settled && !gate.seal()) {
+      closedOut = true;
+      for (const id of sent) refused.push({ tabId: id, ok: false, reason: 'close_prepare_timeout', inputDelivery: 'not_sent', stage: 'close_preflight' });
+      return withRefusals({ closed: [], blocked: [] });
+    }
+    const settleBy = gate.deadline + SWEEP_SETTLE_MS;
+    while (!settled && clock() < settleBy) await sleep(Math.min(pollMs, 50, Math.max(1, settleBy - clock())));
+    confirmFrom = clock();
   }
-  await until(() => Promise.all(requests), confirmFrom + confirmMs);
+  if (!sweepClose) await until(() => Promise.all(requests), confirmFrom + confirmMs);
   if (!sent.length) return withRefusals({ closed: [], blocked: [] });
   const pending = new Set(sent);
   const closed = [];
@@ -779,6 +958,8 @@ export async function closeAndConfirm(tabIds, { listTabs, closeTab, sleep = real
       heldCloseObserver.pending = true;
     } else await markCloseBlocked(id, clock());
   }
+  // SWEEP1: gone without a complete closed receipt (unknown delivery): unregistered, but never reported as closed.
+  if (sweepClose && !sweepClose.resolved && closed.length) return withRefusals({ closed: [], blocked: [...pending], unconfirmed: closed });
   return withRefusals({ closed, blocked: [...pending] });
 }
 
@@ -875,10 +1056,71 @@ export async function closeAgentTab(tabId, deps = {}) {
   } };
 }
 
+/** SWEEP1: a sweep's close that did not pass a check before its request: nothing was sent; the next sweep looks again. */
+const sweepDeferral = (code, stage = 'sweep_recheck') => Object.assign(new Error('自动关闭前的复核未通过，没有发送关闭。'),
+  { code, stage, inputDelivery: 'not_sent' });
+
+/** SWEEP1: the one close request a sweep may write, before its deadline; once sealed (the deadline passed with no
+ * request), never. enter() is the synchronous last step before the request. */
+function sweepGate(clock, ms) {
+  const deadline = clock() + ms;
+  let sealed = false, entered = false;
+  return { deadline,
+    enter() {
+      if (sealed || entered || clock() >= deadline) { sealed = true; throw sweepDeferral('close_prepare_timeout', 'close_preflight'); }
+      entered = true;
+    },
+    /** @returns {boolean} whether the request was entered (then it is awaited); otherwise sealed now */
+    seal() { if (!entered) sealed = true; return entered; } };
+}
+
+/**
+ * SWEEP1 r1 (A2): the tab in front of the user, for a sweep, with "unknown" kept apart from a verified absence:
+ * { known: true, tabId: null } Chrome is known not to be the frontmost app; { known: true, tabId } the one active tab of
+ * Chrome's front window (index 1, not minimized) while Chrome is frontmost; { known: false } anything else (no
+ * frontmost app in the listing, a window without an index, a minimized or missing front window, no single active tab).
+ */
+export function sweepFrontTab(list) {
+  if (!list || !Array.isArray(list.windows)) return { known: false };
+  let chromeFront;
+  if (Number.isSafeInteger(list.frontmostPid) && Number.isSafeInteger(list.chromePid)) chromeFront = list.frontmostPid === list.chromePid;
+  else if (typeof list.frontmost === 'string' && list.frontmost.trim()) chromeFront = list.frontmost === 'Google Chrome';
+  else return { known: false };
+  if (!chromeFront) return { known: true, tabId: null };
+  if (list.windows.some(w => !Number.isSafeInteger(w?.index))) return { known: false };
+  const win = list.windows.find(w => w.index === 1);
+  if (!win || win.minimized !== false) return { known: false };
+  const active = (win.tabs || []).filter(t => t?.active === true);
+  if (active.length !== 1 || !Number.isSafeInteger(Number(active[0].id))) return { known: false };
+  return { known: true, tabId: Number(active[0].id) };
+}
+
+/** SWEEP1: what a fresh listing says against the selected record; null = still the same idle agent tab, not in front. */
+function sweepLiveMismatch(rec, list, chromePid) {
+  if (!list || Number(list.chromePid) !== chromePid) return 'chrome_changed';
+  const live = findLiveTab(list, rec.tabId);
+  if (!live || rec.windowId == null || live.windowId !== Number(rec.windowId)) return 'tab_changed';
+  if (typeof live.url !== 'string' || !live.url.trim() || !sameUrl(live.url, rec.expectedUrl)) return 'url_changed';
+  const front = sweepFrontTab(list);
+  if (!front.known) return 'front_unknown';
+  if (front.tabId === Number(rec.tabId)) return 'front_tab';
+  return null;
+}
+
+/** SWEEP1: a test's closeTab stands in for the monitored Session; the same checks, in the same order, run around it. */
+const genericSweepClose = closeTab => async (target, hooks) => { await hooks.afterMonitor(); hooks.final(); return closeTab(target.tabId); };
+
 /**
  * Sweep (timer, startup, and session end with exitingPid = this pid).
- * @param opts  { exitingPid, now, ttlMs, isAlive, lockDir } + closeAndConfirm deps
- * @returns {Promise<{closed:object[], blocked:object[], dropped:object[], marked:{tabId,why}[]}>}
+ * SWEEP1: it closes again, one tab at a time, each under a non-waiting reservation of the input lock held until that
+ * close is settled (busy: deferred to the next sweep; a takeover always holds the lock). The close goes through a
+ * monitored, begun, non-takeover native Session (bridge.js sweepCloseTab): no hold, veil, activation or input event.
+ * Right before it, with the monitor running, Chrome and the registry are read again: same Chrome, same window, the
+ * agent's URL, not the front window's active tab, the record unchanged since selection, every protection, the owner
+ * idle. Anything else, or anything unknown, defers. A close whose outcome is not a complete closed receipt is never
+ * retried and never reported closed (closeBlocked if the tab stays).
+ * @param opts  { exitingPid, now, ttlMs, isAlive, lockDir } + closeAndConfirm deps (+ sweepClose, activity for tests)
+ * @returns {Promise<{closed:object[], blocked:object[], dropped:object[], marked:{tabId,why}[], unconfirmed?, deferred?}>}
  */
 export async function sweepTabs({ exitingPid = null, now = Date.now(), ttlMs = tabTtlMs(), isAlive = alive, lockDir = LOCK_DIR, ...deps } = {}) {
   // 「暂停 AI 操作」 in the panel: no automatic closing either (Codex r13 A2); a later sweep does it after the resume.
@@ -887,18 +1129,75 @@ export async function sweepTabs({ exitingPid = null, now = Date.now(), ttlMs = t
   const recs = await allTabs();
   if (!recs.length) return none;
   const d = { ...(deps.listTabs && deps.closeTab ? {} : await defaultDeps({ cold: true })), ...deps };
+  const activity = d.activity || (ownerPid => ownerActivity(ownerPid, { isAlive }));
   const { list, quiet, userTabId } = await observeUserTab({ listTabs: d.listTabs, lockDir, clickedSince: d.clickedSince });
-  const plan = planSweep(recs, list, { userTabId, lockQuiet: quiet, exitingPid, now, ttlMs, isAlive });
+  const opts = { exitingPid, now, ttlMs, isAlive, activity };
+  const plan = planSweep(recs, list, { userTabId, lockQuiet: quiet, ...opts });
   for (const m of plan.marks) await markTakenOver(m.tabId, m.why, now);
   for (const r of plan.drop) await forgetTab(r.tabId);
-  const ok = plan.close.filter(r => closeVerdict(r, findLiveTab(list, r.tabId)).ok);
+  // SWEEP1 r0: only a record whose agent input is tracked (inputTracked: written by this build) can be known free of it.
+  const ok = plan.close.filter(r => r.inputTracked === true && closeVerdict(r, findLiveTab(list, r.tabId)).ok);
   if (ok.length && S.get('paused')) return { ...none, dropped: plan.drop, marked: plan.marks, paused: true };
   const existing = new Set((list?.windows || []).flatMap(w => (w.tabs || []).map(t => Number(t.id))));
-  const res = await closeAndConfirm(ok.map(r => r.tabId), { ...d,
-    expectedRecords: new Map(ok.map(r => [Number(r.tabId), r])),
-    canCloseRecord: rec => !S.get('paused') && decideSweep([rec], existing, frontActiveTabId(list),
-      { exitingPid, now, ttlMs, isAlive }).close.length === 1 });
-  const pick = (ids) => ok.filter(r => ids.includes(Number(r.tabId)));
-  return { closed: pick(res.closed), blocked: pick(res.blocked), dropped: plan.drop, marked: plan.marks,
-    ...(res.refused?.length ? { deferred: res.refused } : {}) };
+  const decide = (rec, front) => !S.get('paused') && decideSweep([rec], existing, front, opts).close.length === 1;
+  const chromePid = Number.isSafeInteger(list?.chromePid) && list.chromePid > 0 ? list.chromePid : null;
+  const selectionFront = sweepFrontTab(list);   // r1 (A2): unknown at the selection defers every close of this sweep
+  const transport = d.sweepClose || (d.nativeSessionAvailable === false ? null : genericSweepClose(d.closeTab));
+  const clock = d.clock || Date.now;
+  const out = { closed: [], blocked: [], unconfirmed: [], deferred: [] };
+  for (const r of ok) {
+    const tabId = Number(r.tabId);
+    const defer = reason => out.deferred.push({ tabId, ok: false, reason, inputDelivery: 'not_sent' });
+    if (!transport) { defer('native_session_required'); continue; }
+    if (chromePid == null) { defer('chrome_unknown'); continue; }
+    if (!selectionFront.known) { defer('front_unknown'); continue; }
+    const reserved = await tryInputLock('close idle agent tab', async reservation => {
+      const gate = sweepGate(clock, SWEEP_PREPARE_MS);
+      let front = selectionFront.tabId;
+      const seen = { prompt: false };
+      const hooks = {
+        identity: info => {
+          if (!sameUrl(info.url, r.expectedUrl)) throw sweepDeferral('url_changed');
+        },
+        // Chrome again, with the helper's monitor running: a user's navigation, a move, a restart or the tab in front.
+        afterMonitor: async () => {
+          if (!reservation.ours()) throw sweepDeferral('input_busy');
+          const fresh = await d.listTabs();
+          const why = sweepLiveMismatch(r, fresh, chromePid);
+          if (why) throw sweepDeferral(why);
+          front = sweepFrontTab(fresh).tabId;
+        },
+        // Synchronous, the last step before the close request: owner activity first, then the registry (a call's end
+        // touch is written before it stops counting as busy).
+        final: () => {
+          if (S.get('paused')) throw sweepDeferral('paused_by_user');
+          if (!reservation.ours()) throw sweepDeferral('input_busy');
+          if (activity(r.ownerPid) !== 'idle') throw sweepDeferral('owner_active');
+          const current = readSweepRecordSync(tabId);
+          if (current?.inputTracked !== true || !sameSweepRecord(current, r) || !decide(current, front)) throw sweepDeferral('ownership_unverified');
+          gate.enter();
+        },
+      };
+      const sweep = { gate, resolved: false,
+        // r0: whether the page asked "Leave site?" (the helper's close_prompt_pending): never answered, told once (index.js).
+        send: () => transport({ tabId, windowId: Number(r.windowId), chromePid, expectedUrl: r.expectedUrl }, hooks)
+          .catch(e => {
+            if ((e?.promptPending === true || e?.code === 'close_prompt_pending') && e.inputDelivery !== 'not_sent') seen.prompt = true;
+            throw e;
+          }) };
+      const res = await closeAndConfirm([tabId], { ...d, expectedRecords: new Map([[tabId, r]]),
+        canCloseRecord: rec => decide(rec, front), [SWEEP_CLOSE]: sweep });
+      // Tests only (r1 A4): runs while the reservation is still held, after the close settled (or was sealed out).
+      if (typeof d.settledForTests === 'function') await d.settledForTests();
+      return { ...res, promptPending: seen.prompt };
+    }, { lockDir });
+    if (!reserved.ok) { defer('input_busy'); continue; }
+    const res = reserved.result;
+    if (res.closed.includes(tabId)) out.closed.push(r);
+    if (res.blocked.includes(tabId)) out.blocked.push(res.promptPending ? { ...r, promptPending: true } : r);
+    if (res.unconfirmed?.includes(tabId)) out.unconfirmed.push(r);
+    out.deferred.push(...(res.refused || []));
+  }
+  return { closed: out.closed, blocked: out.blocked, dropped: plan.drop, marked: plan.marks,
+    ...(out.unconfirmed.length ? { unconfirmed: out.unconfirmed } : {}), ...(out.deferred.length ? { deferred: out.deferred } : {}) };
 }

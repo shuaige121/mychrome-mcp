@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
 import { normalizeReturnFocus } from '../src/guard.js';
+import * as RECEIPT from '../src/receipt.js';   // TRIM1: the refusal renderer persist / callToolInner call
 
 const [index, lock] = await Promise.all([
   fs.readFile(new URL('../src/index.js', import.meta.url), 'utf8'),
@@ -33,7 +34,7 @@ function harness(attempts, { task = false, reuse = false, takeover = true } = {}
     if (a.idleError) throw failure(a.idleError);
     return a.idle || 0;
   };
-  const c = vm.createContext({ ...pageEventStubs,
+  const c = vm.createContext({ ...pageEventStubs, RECEIPT,
     normalizeReturnFocus, Date: { now: () => state.now }, Math, Number, Error, BridgeError,
     process: { env: {} }, CALL: { getStore: () => diagnostic },
     TASK_CANCELLED: null, TAKEOVER: takeover, PLAN: task ? { task: 'fixture' } : null,
@@ -152,9 +153,9 @@ await check('a diagnostic callback failure cannot change lock acquisition', asyn
 
 await check('pointer motion alone does not impose takeover idle waiting', async () => {
   let reads = 0, slept = 0;
-  const c = vm.createContext({ ...pageEventStubs,
-    Date: { now: () => 1000 }, BridgeError, OWN_INPUT_END: 0, STUCK_KEY_S: 30,
-    NO_REPEAT: /never/, userIdleS: () => 1.5, USER_IDLE_MAX_WAIT_MS: 60_000,
+  const c = vm.createContext({ ...pageEventStubs, RECEIPT,
+    Date: { now: () => 1000 }, BridgeError, OWN_INPUT_END: 0, STUCK_KEY_S: 30, INPUT_SEEN_S: 1.5,
+    NO_REPEAT: /never/,
     B: { cgevent: async () => { reads++; return { idle: 0, keyIdle: 100, held: [] }; } },
     sleep: async () => { slept++; throw Error('unexpected pointer wait'); },
   });
@@ -165,7 +166,8 @@ await check('pointer motion alone does not impose takeover idle waiting', async 
 });
 
 // Characterization of the existing attribution heuristic, not evidence that
-// a physical event belongs to this agent. Held input must always wait.
+// a physical event belongs to this agent. TAKE8 (2026-11-08): nothing waits any more (one reading); the heuristic only
+// decides whether that reading is reported as the user's input (FOCUS3's 'input') or as quiet.
 const ownBoundary = 999_900;
 const handsOffBoundaryCases = [];
 for (const delta of [0, 1, 19, 20, 21]) {
@@ -181,15 +183,14 @@ handsOffBoundaryCases.push(
   { name: 'missing-keyAt/fallback-own/held', own: ownBoundary, held: ['左 ⇧'], wait: true },
 );
 for (const row of handsOffBoundaryCases) {
-  await check(`hands-off 20ms boundary: ${row.name}`, async () => {
+  await check(`hands-off 20ms boundary (TAKE8: reported, never waited): ${row.name}`, async () => {
     let now = 1_000_000, reads = 0;
-    const sleeps = [];
+    const sleeps = [], seen = [];
     const first = { keyIdle: 0.1, held: row.held,
       ...(Number.isFinite(row.keyAt) ? { keyAt: row.keyAt } : {}) };
     const c = vm.createContext({
       Date: { now: () => now }, Number, Math, BridgeError, OWN_INPUT_END: row.own,
-      STUCK_KEY_S: 30, NO_REPEAT: /^(左|右) (⌘|⇧|⌥|⌃)$|^fn$|^鼠标/,
-      userIdleS: () => 1.5, USER_IDLE_MAX_WAIT_MS: 60_000,
+      STUCK_KEY_S: 30, INPUT_SEEN_S: 1.5, NO_REPEAT: /^(左|右) (⌘|⇧|⌥|⌃)$|^fn$|^鼠标/,
       cancelledError: () => new BridgeError('cancelled', 'cancelled'),
       B: { cgevent: async () => {
         reads++; assert.ok(reads <= 2, 'bounded fake transport');
@@ -198,10 +199,11 @@ for (const row of handsOffBoundaryCases) {
       sleep: async ms => { sleeps.push(ms); now += ms; },
     });
     vm.runInContext(fn(index, 'waitForHandsOff'), c);
-    const elapsed = await c.waitForHandsOff();
-    assert.equal(reads, row.wait ? 2 : 1);
-    assert.equal(sleeps.length, row.wait ? 1 : 0);
-    assert.equal(elapsed, row.wait ? (row.held.length ? 100 : 1400) : 0);
+    const elapsed = await c.waitForHandsOff({ onObserve: kind => seen.push(kind) });
+    assert.equal(reads, 1);
+    assert.equal(sleeps.length, 0);
+    assert.equal(elapsed, 0);
+    assert.deepEqual(seen, [row.wait ? 'input' : 'quiet']);
   });
 }
 

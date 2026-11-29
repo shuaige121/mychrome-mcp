@@ -352,6 +352,7 @@ struct NativeInputProbeError: Error { let code:String; let message:String; var d
 func nativePageContent(pid:pid_t,expectedWindow:Int) throws->[String:Any] { ["ok":true,"qaContent":Int(pid)] }
 func nativeInputProbe(pid:pid_t,expectedWindow:Int,point:CGPoint?) throws->[String:Any] { ["ok":true,"qaInput":Int(pid)] }
 func nativeDialogCommand(_ args:[String])->Never { emit(["ok":true,"qaDialog":args.count]) }
+func windowProfilesCommand(_ args:[String])->Never { emit(["ok":true,"qaWindowProfiles":args.count]) }
 ${body}
 fail("qa_unhandled","Dispatch did not handle the fixture")
 `;
@@ -377,14 +378,17 @@ try {
     {name:'unbound dialog cold',args:['dialog'],expected:{ok:true,qaDialog:1}},
     {name:'axinput given PID',args:['axinput','777','--window','5','--focus'],expected:{ok:true,qaInput:777}},
     {name:'axcontent given PID',args:['axcontent','777','--window','5'],expected:{ok:true,qaContent:777}},
-    {name:'axinput warm',...framing(['axinput','777','--window','5','--focus'],true),error:'usage'}
+    {name:'axinput warm',...framing(['axinput','777','--window','5','--focus'],true),error:'usage'},
+    // PROF9: the pid-bound window-profile read dispatches before discovery, cold only.
+    {name:'windowprofiles given PID',args:['windowprofiles','--pid','777'],expected:{ok:true,qaWindowProfiles:3}},
+    {name:'windowprofiles warm',...framing(['windowprofiles','--pid','777'],true),error:'usage'}
   ];
   for(const fixture of cases) {
     const result=await runOwned(current,fixture.args,{input:fixture.input,retain:true});
     assert.equal(result.code,0,JSON.stringify(result)); assert.equal(result.stderr,fixture.stderr??'');
     const parsed=JSON.parse(result.stdout);
-    if(fixture.error) { assert.equal(parsed.ok,false); assert.equal(parsed.error,fixture.error); }
-    else assert.deepEqual(parsed,fixture.expected);
+    if(fixture.error) { assert.equal(parsed.ok,false,fixture.name); assert.equal(parsed.error,fixture.error,fixture.name); }
+    else assert.deepEqual(parsed,fixture.expected,fixture.name);
     const old=await runOwned(mutant,fixture.args,{input:fixture.input,retain:true});
     assert.equal(old.code,73); assert.equal(old.signal,null); assert.equal(old.stderr,'qa_discovery_reached\n'); assert.equal(old.stdout,'');
     assert.throws(()=>assert.equal(old.code,0,fixture.name+': expected normal dispatch, reached discovery sentinel'),assert.AssertionError);

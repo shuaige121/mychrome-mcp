@@ -5,6 +5,7 @@ import { runInputAction, normalizeReturnFocus } from '../src/guard.js';
 import { BridgeError } from '../src/bridge.js';
 import { createPageEvents, PAGE_PROMPT_CATALOG, matchPromptRule, normalizePromptText } from '../src/page-events.js';
 import { source, target, template, rule, settings, observation, tick } from './page-event-fixtures.mjs';
+import { displayOffStubs } from './page-event-test-stubs.mjs';
 const index = await fs.readFile(new URL('../src/index.js', import.meta.url), 'utf8');
 function production(name, text = index) {
   const start = text.search(new RegExp(`^(?:async )?function ${name}\\(`, 'm'));
@@ -64,7 +65,7 @@ function harness(options = {}, modifiedIndex = index) {
     waitForUserIdle: forbidden('idle'), waitForHandsOff: forbidden('handsOff'),
     userActedSince: forbidden('userActedSince'), userClickedSince: forbidden('userClickedSince'),
     startGap: () => {}, debugLog: () => {}, publishPageEventStatus: () => {}, resumePageObservation: () => {},
-    closeTaskFeed: () => {}, writeTaskState: () => {}, taskInterruptionReason: x => x, HANDOFFS: new Map() };
+    closeTaskFeed: () => {}, writeTaskState: () => {}, taskInterruptionReason: x => x, HANDOFFS: new Map(), ...displayOffStubs };
   // Execute unchanged production functions in this realm, so strict plain-object
   // settings validation is real; only native/UI effects are inert injected ops.
   const build = new Function('h', 'd', `const {${Object.keys(deps).join(',')}}=d;

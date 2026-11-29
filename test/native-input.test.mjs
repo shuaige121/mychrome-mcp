@@ -19,9 +19,12 @@ function harness() {
     documentToken: token, focusedDocumentToken: token, nativePopup: false,
     menuOpen: false, nativeMenuOpen: false, blocker: null };
   const cache = new Map([[7, { pid: 50, window: 90, documentToken: token, at: Date.now() }]]);
-  const state = { next: [{ ...standard }], paused: false, menu: { known: true, menuOpen: false } };
+  const state = { next: [{ ...standard }], paused: false, menu: { known: true, menuOpen: false }, dialogReads: 0 };
   const c = vm.createContext({
     B: {
+      // SMALL5: recoverNativeMenu reads the page-dialog state first; none is open here (its cases: test/small5.test.mjs).
+      // Counted apart from `calls`, so the call orders below are unchanged.
+      pageDialog: async () => { state.dialogReads++; return { ok: true, known: true, open: false }; },
       axInput: async args => { calls.push(['ax', args]); return state.next.length > 1 ? state.next.shift() : state.next[0]; },
       axMenuState: async () => {
         calls.push(['cold']); state.onCold?.();

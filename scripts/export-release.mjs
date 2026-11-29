@@ -21,7 +21,8 @@ const PUBLIC_MEDIA = new Map([
   // OCR1 warm-up image: synthetic sample words and numbers only (coordinator privacy review 2026-11-04).
   ['src/ocr-warm.png', { format: 'png', maxBytes: 256 * 1024 }],
 ]);
-const FORBIDDEN = /(^|\/)(?:\.git|\.ssh|\.aws|\.npmrc|\.netrc|node_modules|bin|verification|handover|experiments|sessions?|histories|cache|caches|logs|\.env(?:\..*)?|auth\.json|Codex\.local\.md|settings\.local\.json|[^/]*credentials[^/]*)(?:\/|$)|^docs\/(?:live|research|discussion[^/]*|marketing|routing-eval)(?:\/|$)|\.(?:log|jsonl|db|sqlite\d*|png|jpe?g|gif|webp|mp4|mov|tgz|zip)$/i;
+// docs/archive/ holds internal process notes moved out of docs/ (HOUSE1); like their old folders they never ship.
+const FORBIDDEN = /(^|\/)(?:\.git|\.ssh|\.aws|\.npmrc|\.netrc|node_modules|bin|verification|handover|experiments|sessions?|histories|cache|caches|logs|\.env(?:\..*)?|auth\.json|Codex\.local\.md|settings\.local\.json|[^/]*credentials[^/]*)(?:\/|$)|^docs\/(?:archive|live|research|discussion[^/]*|marketing|routing-eval)(?:\/|$)|\.(?:log|jsonl|db|sqlite\d*|png|jpe?g|gif|webp|mp4|mov|tgz|zip)$/i;
 const CONTENT_RULES = [
   ['private key', /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/],
   ['GitHub token', /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})\b/],

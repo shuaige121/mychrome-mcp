@@ -358,12 +358,12 @@ const said = r => `${r.ms} ms; ${r.holds} hold(s), clear asked ${JSON.stringify(
 /** The user pressed and released S once, 150 ms after the first reading showed A held (A itself stays held: stale). */
 const typedAfter = () => keyboard({ stale: [0], restMs: 1500, onFirstRead: t => state.kb.presses.push({ code: 1, from: t + 150, to: t + 230 }) });
 
-add('new', 'after-other-key', 'the field case: A reads held while the user typed S after it, then paused: one key-up for A inside the hold, the key press proceeds, stuckKeyCleared A on the row and receipt, no request to press the key', async () => {
+add('new', 'after-other-key', 'the field case: A reads held while the user types S after it: one key-up for A inside the hold (TAKE8: at the first reading, quietS 0, not after a pause), the key press proceeds, stuckKeyCleared A on the row and receipt, no request to press the key', async () => {
   await world({ kb: typedAfter() });
   const r = await run('press_key', { tab: 10, key: 'enter' });
   evidence.push(`after-other-key: ${said(r)}`);
   assert.equal(r.isError, false, r.text);
-  assert.deepEqual(r.asked, [{ keys: [0], quietS: 3 }]);
+  assert.deepEqual(r.asked, [{ keys: [0], quietS: 0 }]);
   assert.equal(r.releases.length, 1, said(r));
   assert.equal(r.releases[0].holding, true);
   assert.deepEqual(r.keyDowns, []);
@@ -380,7 +380,7 @@ add('new', 'silent-threshold', 'A reads held with no key activity for 31 s (the 
   const r = await run('press_key', { tab: 10, key: 'enter' });
   evidence.push(`silent-threshold: ${said(r)}`);
   assert.equal(r.isError, false, r.text);
-  assert.deepEqual(r.asked, [{ keys: [0], quietS: 30 }]);
+  assert.deepEqual(r.asked, [{ keys: [0], quietS: 0 }]);   // TAKE8: released at once, no quiet required
   assert.equal(r.releases.length, 1);
   assert.deepEqual(r.inputs, ['key']);
   assert.equal(r.row?.stuckKeyCleared, 'A');
@@ -426,26 +426,46 @@ add('new', 'error-receipt', 'released, then the action refused for another reaso
   assert.equal(r.releases.length, 1);
 });
 
-add('guard', 'real-hold', 'A really held (repeating every 50 ms) for 1.2 s, then released: nothing requested or released; the hold waits until the user is done, as before', async () => {
+add('kept', 'real-hold', 'TAKE8 (was guard: the hold waited until the user was done): A really held (repeating every 50 ms) for 1.2 s: not waited out — released once inside the hold at the first reading, the key press proceeds at once, no key-down of the release', async () => {
   await world({ kb: keyboard({ stale: [], restMs: 5000, onFirstRead: t => state.kb.presses.push({ code: 0, from: t - 400, to: t + 1200, repeat: true }) }) });
   const r = await run('press_key', { tab: 10, key: 'enter' });
   evidence.push(`real-hold: ${said(r)}`);
-  assert.deepEqual(r.asked, [], 'a release was requested for a key really held');
-  assert.equal(r.releases.length, 0);
+  assert.deepEqual(r.asked, [{ keys: [0], quietS: 0 }], 'the held key was not handed to the hold');
+  assert.equal(r.releases.length, 1);
+  assert.deepEqual(r.keyDowns, []);
   assert.equal(r.isError, false, r.text);
-  assert.ok(r.ms >= 1200 + 1400, `did not wait for the user: ${r.ms} ms`);
+  assert.deepEqual(r.inputs, ['key']);
+  assert.ok(r.ms < 1200, `waited for the user: ${r.ms} ms`);
 });
 
-add('guard', 'modifier-unchanged', 'left ⌘ reads held for a whole round with no key event: input_stuck as before (asks for the key), nothing requested or released, no hold', async () => {
+add('guard', 'modifier-unchanged', 'left ⌘ reads held (70 s, no key event): a modifier is never released and (TAKE8) never waited for a whole round: the hold refuses it (input_held, a few quick tries), nothing requested or released, nothing sent', async () => {
   await world({ kb: keyboard({ stale: [55], restMs: 70_000 }) });
   idx.__setRetryForTests({ maxMs: 1200, pauseMs: 10 });
   const r = await run('press_key', { tab: 10, key: 'enter' });
   evidence.push(`modifier-unchanged: ${said(r)}`);
   assert.deepEqual(r.asked, [], 'a modifier release was requested');
   assert.equal(r.releases.length, 0);
-  assert.equal(r.holds, 0);
-  assert.equal(r.error?.code, 'input_stuck', r.text);
-  assert.match(r.text, /「左 ⌘」一直按着/);
+  assert.ok(r.holds >= 1 && r.holds <= 4, `holds: ${r.holds}`);
+  assert.deepEqual(r.inputs, []);
+  assert.equal(r.error?.code, 'input_held', r.text);
+  assert.match(r.text, /「左 ⌘」正被按着/);
+});
+
+/* ---- FIELDFIX1 (problem 4): the readings of an input_held refusal reach the row (production callTool, the dry helper's hold) */
+add('new', 'ff1-held-row', 'FIELDFIX1: left ⌘ reads held: the final input_held row carries the hold\'s readings (key name, combined-session table, ms since the last keyDown in each table) and what the hands-off reading just before saw (same) and how long before; the agent text is unchanged', async () => {
+  await world({ kb: keyboard({ stale: [55], restMs: 70_000 }) });
+  idx.__setRetryForTests({ maxMs: 1200, pauseMs: 10 });
+  const r = await run('press_key', { tab: 10, key: 'enter' });
+  const keys = ['heldKeys', 'heldCombined', 'heldButtons', 'heldHidDownMs', 'heldCombinedDownMs', 'heldOwnMs', 'heldSeen', 'heldGapMs', 'heldClear'];
+  const row = Object.fromEntries(keys.filter(k => r.row && k in r.row).map(k => [k, r.row[k]]));
+  evidence.push(`ff1-held-row: ${said(r)}; held facts ${JSON.stringify(row)}`);
+  assert.equal(r.error?.code, 'input_held', r.text);
+  assert.equal(row.heldKeys, 'key55'); assert.equal(row.heldCombined, 'up'); assert.equal(row.heldSeen, 'same');
+  assert.equal(row.heldButtons, 0); assert.equal(row.heldHidDownMs, 100_000); assert.equal(row.heldCombinedDownMs, 100_000);
+  assert.ok(Number.isSafeInteger(row.heldGapMs) && row.heldGapMs < 5_000, `gap ${row.heldGapMs}`);
+  assert.equal('heldOwnMs' in row, false, 'no key of ours was posted in this process');
+  for (const k of keys) assert.equal(r.text.includes(k), false, `${k} in the agent text`);
+  assert.match(r.text, /「左 ⌘」正被按着/);
 });
 
 /* ---- r1 */
@@ -455,7 +475,7 @@ async function withNotices(lang, fn) {
   const sends = [];
   idx.__notifyForTests({ send: text => sends.push(text), everyMs: 60_000, enabled: true });
   process.env.CHROME_BRIDGE_UI_LANG = lang;
-  try { return { r: await fn(), sends: sends.filter(t => /^(agent 想操作 Chrome|The AI tried to use Chrome)/.test(t)) }; }
+  try { return { r: await fn(), sends: sends.filter(t => /^(agent 没能操作 Chrome|The AI could not use Chrome)/.test(t)) }; }
   finally { delete process.env.CHROME_BRIDGE_UI_LANG; idx.__notifyForTests({ send: () => {}, everyMs: 60_000 }); }
 }
 
@@ -511,7 +531,7 @@ add('new', 'two-keys-one-call', 'r1 A3: A released on the first attempt (activat
   const r = await run('press_key', { tab: 10, key: 'enter' });
   evidence.push(`two-keys-one-call: ${said(r)}`);
   assert.equal(r.isError, false, r.text);
-  assert.deepEqual(r.asked, [{ keys: [0], quietS: 30 }, { keys: [1], quietS: 30 }]);
+  assert.deepEqual(r.asked, [{ keys: [0], quietS: 0 }, { keys: [1], quietS: 0 }]);   // TAKE8: quietS 0
   assert.equal(r.releases.length, 2);
   assert.equal(r.row?.stuckKeyCleared, 'A+S', JSON.stringify(r.row));
   assert.match(r.text, /stuckKeyCleared: A\+S/);
@@ -542,7 +562,7 @@ add('new', 'goto-clears', 'r1 A4: 「带我去」 with A stale (31 s, no key act
     evidence.push(`goto-clears: ${status}/${result.reason}; holds ${state.holds.length}, asked ${JSON.stringify(state.holds.map(h => h.clearStuck))}; ` +
       `releases ${ups.length}; activations ${state.activations}`);
     assert.equal(status, 'shown', JSON.stringify(result));
-    assert.deepEqual(state.holds.map(h => h.clearStuck), [{ keys: [0], quietS: 30 }]);
+    assert.deepEqual(state.holds.map(h => h.clearStuck), [{ keys: [0], quietS: 0 }]);   // TAKE8: quietS 0
     assert.equal(ups.length, 1);
     assert.equal(ups[0].holding, true);
     assert.equal(state.activations, 1, 'the goto did not proceed to the tab');

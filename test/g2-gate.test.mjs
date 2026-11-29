@@ -8,6 +8,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { JSDOM } from 'jsdom';
 import { pageScript, BridgeError } from '../src/bridge.js';
 import { RoutineError } from '../src/routine-runner.js';
+import { displayOffStubs } from './page-event-test-stubs.mjs';
 
 const source = await fs.readFile(new URL('../src/index.js', import.meta.url), 'utf8');
 function production(name) {
@@ -144,6 +145,7 @@ await check('G2 new-fix: relocation after a wheel burst onto a new challenge doc
     Object.assign(h.c, {
       planScrollStep: (_l, { exhausted }) => exhausted.size || posted.length ? { done: true } : { point: { x: 1, y: 1 }, notches: 2, dir: 'down', key: 'doc', index: 0 },
       aimClickable: () => false, MAX_SCROLL_BURSTS: 8, originFor: () => ({ x: 0, y: 0 }),
+      MAX_SCROLL_BURSTS_PROGRESS: 8, scrollProgressed: () => false,   // FIELDFIX1: scrollToTarget's new names
       pointerTo: async () => {}, sleep: async () => {}, settlePause: () => 0, between: () => 0, inputSpeedNow: () => 1,
       // The wheel reaches a page that navigates to a bot check.
       post: async (_s, _ctx, kind) => { posted.push(kind); h.become(CHALLENGE); return { sent: 2 }; },
@@ -373,6 +375,7 @@ async function realLockClick({ during, html = CLEAN }) {
     withTurn: (ops, turn) => ({ ...ops, turn }), queueNote: () => '', userActedSince: async () => false, userClickedSince: async () => false,
     waitForUserIdle: async () => 0, waitForHandsOff: async () => 0, openOwnSession: async () => { sessions.push('session'); throw new Error('no helper in this test'); },
     debugLog() {}, focusReturnNote: () => '', LATE_USER_NOTE: () => '', boundsRect: b => b, guardNativeSelect: async () => { throw new Error('not reached'); },
+    ...displayOffStubs,
   });
   h.B.chromeInfo = async () => ({ tabId: 7, windowId: 9, chromePid: 42, cgWindow: 70, bounds: { left: 0, top: 0, width: 1000, height: 800 }, url: 'https://example.test/page' });
   h.B.listTabs = async () => [];

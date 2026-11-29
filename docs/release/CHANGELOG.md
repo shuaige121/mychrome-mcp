@@ -2,6 +2,107 @@
 
 Release notes describe changes in this source tree. A source version, an npm publication, a GitHub push and a successful live test are separate events.
 
+## 0.16.0 — 2026-11-29
+
+### Opening pages
+
+In 0.16.0, the assistant opens web pages with `open_tab`, and `url` is the only required argument. `why` is now an optional hint (`needs_user_login`, `same_page_with_user`, `user_asked`, `site_restricts_automation` or `other_tool_failed`). MyChrome's instructions no longer send public pages to a web fetch or headless Playwright first; they tell the assistant to open web pages with `open_tab`. MyChrome exposes 19 tools. `site_route`, a routing tool that existed only in development builds after 0.15.0, has been retired: a client or prompt that still calls it gets a `retired` reply that reads nothing, records nothing and points to `open_tab`.
+
+For each page it opens, MyChrome now decides whether the page is served headless, as a loaded tab or with full takeover, and writes that decision to its activity record. With the default settings every page still opens in your Chrome with a brief takeover, as before; the background browser and script input described below are both off by default.
+
+MyChrome has a built-in anti-automation list of 42 sites, among them linkedin.com, facebook.com, xiaohongshu.com, reddit.com, etsy.com, temu.com, indeed.com and zillow.com, and signed-in services such as chatgpt.com, discord.com and taobao.com. Sites on the list always get real mouse and keyboard input.
+
+### Optional background browser (off by default)
+
+MyChrome can open web pages that are not on its site list in its own background browser — a separate headless copy of the Google Chrome already installed on your Mac — instead of in your Chrome window. This is off by default. To turn it on, set `CHROME_BRIDGE_HEADLESS=1` in the MCP server's environment, or add `"headless": true` to MyChrome's `settings.json`; the environment variable takes precedence. `node src/index.js doctor` then shows which browser it will use.
+
+Background pages never use your screen, mouse or keyboard, and they never see your Chrome profile, cookies or logins: each session starts the background browser with a fresh temporary profile, which is deleted when it closes. In a background page the assistant can read, click, type, choose from drop-down lists, scroll, upload a file, answer page dialogs and take screenshots, the same tools as in your Chrome.
+
+If a site answers a background page with 403 or 429, or shows a human check, MyChrome closes that page, waits 16 minutes before the site can be opened again, and then opens it in your Chrome with real input for the next 30 days. If a page asks you to log in, MyChrome reopens it in your own Chrome in the same step, where your logins are. A link to a site on the list is stopped before it loads in the background and opened in your Chrome instead.
+
+Limits: at most 8 background pages per session (more open in your Chrome); files a background page downloads are not saved; background pages close after the agent-tab idle time; and the background browser is not disguised, so some sites refuse it at first. Pressing Esc twice does not stop work in a background page, because there is no takeover; the pause control in the menu bar panel does. The menu bar panel does not show background pages. The background browser was checked in offline tests with local test pages only; it has not been verified on any real website.
+
+### Optional script input for dropdowns and text fields (off by default)
+
+0.16.0 adds an input lane setting. With the default, `real`, `select_option` and `type_text` use the real mouse and keyboard as before. To fill dropdowns and text fields by page script on sites outside the anti-automation list, without taking over the mouse and keyboard or bringing Chrome forward, set `CHROME_BRIDGE_INPUT_LANE=auto` in the MCP server's environment. The menu bar panel has no control for this setting.
+
+With `auto`, real input is still used for sites on the list, sites MyChrome recorded as blocked within the last 30 days, `type_text` with `submit: true` or a line break into a one-line field, password, one-time-code, private and file fields, targets inside frames or shadow DOM, and other targets the page script does not accept. If a script write cannot be confirmed as delivered, the same call makes one attempt with real input; a delivered write is never sent again. A per-site rule cannot choose real input yet. If a task plan already holds the takeover, it stays in place while script actions run.
+
+When a page answers a script action with a 403, a 429 or a human check, MyChrome records the site as blocked, moves it to real input and starts a 16-minute cool-down. During the cool-down, calls on that tab and `open_tab` to that site are refused with `script_cooldown` without touching Chrome, and so are `select_option` and `type_text` on other tabs of the site. Other tools on other tabs of the site are not refused. After the cool-down the assistant is told to open a new tab, which uses real input; the blocked tab stays refused for the rest of that server process. If real input on the site is then blocked too, MyChrome tells the assistant to stop and tell you, and not to change input method or tool.
+
+Script input has not been tried in real Chrome. Controlled inputs built with frameworks such as React, Vue or Angular, rich-text editors, and detection of a block page after a script action are covered by offline tests only.
+
+### Continuing after a hand-off
+
+When the assistant hands a page to you with `wait_for_user`, MyChrome now refuses input on that tab until you click Continue for that hand-off in MyChrome (the menu bar panel or the MyChrome window), or accept the continue dialog of an AI client that shows one. A reply in the chat, pressing Return, a page change or a cleared challenge only ends the observation. After Continue, the assistant's next input on that tab needs a fresh read of the page. In 0.15.0 this was left to the assistant's instructions.
+
+### Takeover, repeated failures and tabs
+
+Input now takes over the mouse and keyboard at once instead of waiting until you stop typing; the `CHROME_BRIDGE_IDLE_S` setting is ignored.
+
+In 0.16.0, a task plan's takeover is given back when the assistant makes no MyChrome call for 2 minutes, or after 30 minutes of continuous takeover. The plan is kept and nothing is cancelled. The plan's next input takes over again without a new `task_plan`, and that reply tells the assistant once that input had been given back. The takeover card shows the reason as it closes, and the menu bar panel keeps it until the plan continues or ends. To change the 2 minutes, set `CHROME_BRIDGE_PLAN_GAP_MS` (milliseconds); the 30-minute limit has no setting.
+
+A call that fails the same way three times in a row within 10 minutes (same tool, tab and error) is refused the next time with `repeat_blocked`, before anything is sent to Chrome. The block lifts after a successful call on the same tab, for one try at a target not tried yet, 5 minutes after the last failure, or when you click Continue or pause MyChrome. A new `task_plan` does not lift it. When the failure was caused by a window outside Chrome, one call is allowed after 20 seconds. The block is kept per server process and is cleared when the process is replaced. Failed replies now end with one line saying what to do next and what not to do.
+
+During a task plan, a tab the assistant moved to another page by clicking a link is still treated as the assistant's tab, so `close_tab` can close it. Scrolling to a target far down a page now continues past 12 wheel bursts while each burst brings the target closer, up to 24. Neither change has been checked on a live site.
+
+### Windows in the way
+
+Refusals caused by something in the way now name it with one word from a fixed list, such as a page dialog, a Chrome bubble, another app's window, a macOS password or permission prompt, secure input or the lock screen, and the next-step line follows that word. No window title, text or app name is included.
+
+Hover tooltips, suggestion lists and the link address strip at the bottom of the Chrome window are no longer treated as page dialogs. Other small Chrome windows without buttons no longer stop `read_page`, `screenshot` or input checks; the reply carries a one-line note instead. A Chrome bubble with buttons is treated as Chrome's own only when Chrome's interface language is verified as English or Simplified Chinese; otherwise it is refused as before. Because a suggestion list no longer blocks the page, Return pressed while a suggestion is highlighted may select it; this is inferred and has not been tested.
+
+`answer_dialog` now answers only a page's own alert, confirm or prompt, and refuses anything else with `chrome_prompt_not_supported` without pressing it. When another app's window or a macOS prompt blocks a step, MyChrome gives the takeover back and keeps the plan. The assistant may then use computer use to look at and click a blocking window outside Chrome, and return to MyChrome; it is told not to click Chrome's own windows that way. You get a notification for a macOS prompt, secure input or the lock screen.
+
+These rules were built from recorded window structures and checked in offline tests; they have not been checked against real Chrome windows.
+
+### Reading when Chrome does not answer
+
+In 0.16.0, `read_page` waits 8 seconds for the page instead of 25. If Chrome does not answer, for example while a page menu or a password field holds it, MyChrome returns a picture of the web page area with on-device text recognition. If it cannot take the picture, it stops at once with `cannot_check` and asks the assistant to tell you in the chat rather than retry. For 60 seconds after Chrome fails to answer, plain reads wait 4 seconds.
+
+The picture is available only for a tab this session has already looked up, for example through a screenshot or an input step. An open dropdown menu is a separate window and does not appear in the picture. This was checked once on a page whose script was busy; the case where a menu holds Chrome has not been tested.
+
+### Confirmations you asked for
+
+When you have explicitly asked for a confirm, submit, purchase or payment, the assistant is now told to click it itself instead of handing it back to you. Hand-offs remain for what only you can do: a login with credentials the assistant does not have, a one-time code, a CAPTCHA or bot check, a private field, or a payment or confirmation you did not ask for.
+
+### Site catalogs replace the `routines` tool
+
+The MCP `routines` tool is replaced by `site_flow`. The Website routines page in the MyChrome window is unchanged. `site_flow` keeps a local catalog for each site: its search pages, their filters and filter values, which values a URL parameter can set, and where the results and their count are. It never stores a value you chose, account data or a result row.
+
+With `apply`, the assistant sets the chosen filters in one call, only through URL parameters verified on that site; a choice that needs a click comes back as `not_applied`. Each reply states the count the site shows, the rows read and whether the result is complete, up to 10 pages and 200 rows per call. Rows stay in memory for 15 minutes and are not written to disk. A bot check or 403 stops the flow, and the site is refused for 16 minutes (`site_cooling`). Save, contact, submit and pay steps are not run by `site_flow`.
+
+Catalogs are stored in a `catalogs` folder next to MyChrome's settings; set `CHROME_BRIDGE_CATALOGS_DIR` to use another folder. Result recognition was written against a test page and has not been checked on real sites.
+
+### Updating
+
+This release changes the native helpers. After updating your checkout, rebuild them with `npm run build`. Until they are rebuilt, `answer_dialog` refuses every dialog, and the menu bar panel shows some new activity rows without their labels.
+
+Source installation only; no npm publication.
+
+### Change list
+
+- Make `open_tab.why` optional (`url` is the only required argument) and replace the routing lines of the server instructions with one `open_tab` line. The server exposes 19 tools.
+- Retire `site_route` (present only in development builds after 0.15.0); calls from older prompts receive a `retired` error that reads and records nothing and names `open_tab`.
+- Decide an open tier (headless, loaded or takeover) for each `open_tab` and `site_flow` open and record `tier`, `tierReason`, `tierServed` and `openWhy` on the activity row. With the default settings every open is still served by the real-Chrome takeover path.
+- Add a built-in anti-automation list of 42 sites; listed sites always open in the user's Chrome with real input.
+- Add the optional background browser (`CHROME_BRIDGE_HEADLESS` / `"headless"`, default off): a separate headless copy of the installed Google Chrome with a fresh temporary profile per session serves headless-tier opens and the page tools on those tabs. A 403, 429 or human check closes the page and starts the 16-minute cool-down; a login page reopens in the user's Chrome in the same call; links to listed sites open in the user's Chrome. At most 8 background pages per session. `doctor` reports which browser it would use. Not verified on real websites; the panel does not show background pages.
+- Add the input lane setting (`CHROME_BRIDGE_INPUT_LANE`, values `real` and `auto`, default `real`). With `auto`, `select_option` and `type_text` write by page script outside the anti-automation list, with one real-input attempt in the same call when a write is not delivered. Not verified in real Chrome.
+- On a 403, 429 or human check after a script action, record the site as blocked, refuse its tab, other tabs' `select_option`/`type_text` and `open_tab` to the site for 16 minutes (`script_cooldown`, `not_sent`), then require a new tab on real input; stop if real input is blocked too.
+- Refuse input on a handed-off tab until the user clicks Continue in MyChrome or accepts the client's continue dialog; a chat reply, Return, navigation or a cleared challenge only ends the observation. The next input needs a fresh `read_page` of that tab.
+- Take over input at once instead of waiting for keyboard idle; `CHROME_BRIDGE_IDLE_S` is ignored.
+- Give a task plan's takeover back after 2 minutes without a call (`CHROME_BRIDGE_PLAN_GAP_MS`) or 30 minutes held; keep the plan and retake on its next input. Log `auto_release` rows (`plan_idle`, `plan_max`, `outside_window`).
+- Refuse a call after three identical failures (tool, tab, code) within 10 minutes with `repeat_blocked`, before Chrome is touched; a new `task_plan` does not release it. Append a next-step line to failed replies.
+- Name what blocks a call with a closed 16-word `blocker` vocabulary on replies, `structuredContent.error` and activity rows; never include window titles or text on the read path.
+- Do not bind Chrome's own button-less windows, help tags, passive suggestion lists or the link status strip as page dialogs; reads and input checks continue with a note. Not verified against real Chrome windows.
+- Restrict `answer_dialog` to page JavaScript dialogs; refuse others with `chrome_prompt_not_supported`. Requires rebuilt native helpers.
+- Give the takeover back when another app's window or a macOS prompt blocks a call; notify the user for macOS prompts, secure input and the lock screen.
+- Shorten the plain `read_page` page wait to 8 seconds; when Chrome does not answer, return a page-area capture with text recognition or stop at once with `cannot_check`.
+- Tell agents to click confirm, submit, purchase or payment steps the user explicitly asked for, and allow computer use for a blocking window outside Chrome.
+- Replace the MCP `routines` tool with `site_flow` (catalog, apply, status, stop, capture, verify, mark). Apply uses verified URL parameters only; rows stay in memory for 15 minutes. The GUI routines page is unchanged.
+- Keep a per-tab navigation anchor during a held plan so `close_tab` closes tabs the agent navigated; allow up to 24 scroll bursts while each makes progress.
+- Add closed diagnostic fields to activity rows for dialog-check refusals, scroll stops and `input_held` refusals.
+
 ## 0.15.0 — 2026-11-07
 
 ### Claude Code conversations

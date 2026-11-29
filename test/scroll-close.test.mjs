@@ -3,7 +3,8 @@ import './isolate-settings.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import vm from 'node:vm';
-import { planScrollStep, chainDelta, aimClickable, MAX_SCROLL_BURSTS, BURST_MAX, FAR_BURST_MAX, runInputAction } from '../src/guard.js';
+import { planScrollStep, chainDelta, aimClickable, MAX_SCROLL_BURSTS, BURST_MAX, FAR_BURST_MAX, runInputAction,
+  MAX_SCROLL_BURSTS_PROGRESS, scrollProgressed } from '../src/guard.js';
 import { BridgeError } from '../src/bridge.js';
 
 const source = await fs.readFile(new URL('../src/index.js', import.meta.url), 'utf8');
@@ -73,6 +74,7 @@ async function simulateScroll({ stalled = false, interrupted = false, speed = 1,
   };
   const context = vm.createContext({
     Map, Set, Math, MAX_SCROLL_BURSTS, aimClickable, chainDelta, S: { setting: () => ({ value: 1 }) },
+    MAX_SCROLL_BURSTS_PROGRESS, scrollProgressed,   // FIELDFIX1: scrollToTarget's new names
     CALL: { getStore: () => null }, conversationInputCheck() {},
     planScrollStep: (loc, opts) => planScrollStep(loc, { ...opts, rng: () => wheels.length % 2 ? 0.6 : 0.4 }),
     pointerTo: async () => {}, originFor: () => ({}),
@@ -184,6 +186,7 @@ await check('nested scroller no-progress reports target click not_sent and retai
   const sent = [], requests = [];
   const context = vm.createContext({
     Map, Set, Math, Date, BridgeError, MAX_SCROLL_BURSTS, planScrollStep, chainDelta, aimClickable, S: { setting: () => ({ value: 1 }) },
+    MAX_SCROLL_BURSTS_PROGRESS, scrollProgressed,   // FIELDFIX1: scrollToTarget's new names
     CALL: { getStore: () => null }, conversationInputCheck() {}, B: { listTabs: async () => null },
     originFor: () => ({}), pointerTo: async () => {}, between: () => 0, sleep: async () => {},
     locateTarget: async (_marker, _tab, opts) => { assert.equal(opts?.scroll, undefined); return loc; },

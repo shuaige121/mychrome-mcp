@@ -153,7 +153,7 @@ console.log('wording: list section, reminder line, recovery line, owner names');
   assert.match(sec.join('\n'), /tab=2 stale .*\n {6}→ 网址在你上次 read_page 之后变了，编号已失效：先 read_page\(tab=2\)/);
   assert.match(sec.join('\n'), /tab=3 taken_over .*\n {6}→ 可能被用户动过（它现在的网址不是 agent 打开或点出来的）：先 read_page\(tab=3\) 看现在的页面；确认用户已交回后在这个标签继续/);
   assert.match(sec.join('\n'), /tab=6 taken_over .*\n {6}→ 可能已被用户接手（它被移到了别的窗口）：先不要点击、输入或关闭；可 read_page 查看现状。用户明确交回后在原标签继续，不要另开标签替代/);
-  assert.match(sec.join('\n'), /tab=7 taken_over .*\n {6}→ 用户按你的请求（wait_for_user）处理过它，这不代表收到继续授权：若用户尚未在本次交接后于原对话明确说“继续”，先等待；收到后先 read_page\(tab=7\) 核对同一页面，再恢复原任务/);
+  assert.match(sec.join('\n'), /tab=7 taken_over .*\n {6}→ 用户按你的请求（wait_for_user）处理过它，这不代表收到继续授权：要等用户在 MyChrome 点「继续」（或在对话框里选继续），再 read_page\(tab=7\) 核对同一页面，之后才能输入/);
   assert.match(sec.join('\n'), /tab=4 gone\n {6}→ 已经不在 Chrome 里了/);
   assert.match(sec.join('\n'), /tab=5 ready .*（tab=1 点击弹出）/);
   assert.ok(!sec.some(l => /tab=1 ready.*\n.*→/.test(l)), 'a ready tab got a next step');
@@ -437,8 +437,9 @@ console.log('a tab that is not mine, gone or taken over: the reply lists mine');
   const u = await call('read_page', { tab: 2 });
   assert.match(u.text, /（tab=2 不是你这个会话开的标签。）你这个会话现在可用的标签：tab=10 ready/);
   const f = await call('read_page', {});
-  assert.match(f.text, /（tab=1 不是你这个会话开的标签：没传 tab，用的是最前面的标签。）/);
-  ok('the user\'s tab (also the front tab when no tab was passed): a hint with my tabs, once');
+  // TEXT7 (TAKE8 item 4): read_page without tab used the default page list_tabs stars, not "the front tab".
+  assert.match(f.text, /（tab=1 不是你这个会话开的标签：没传 tab，用的是 list_tabs 标 ★ 的页面。）/);
+  ok('the user\'s tab (also the default page when no tab was passed): a hint with my tabs, once');
 
   const o = await call('read_page', { tab: 12 });
   assert.match(o.text, new RegExp(`（tab=12 是一个已退出的 agent「gone-agent」（进程 ${DEAD}）开的，不是你的。）你这个会话现在可用的标签：tab=10 ready`));
@@ -630,12 +631,12 @@ console.log('wait_for_user hands my tab to the user: afterwards, wait for explic
   // Observation ends without a chat reply; instructions require explicit continuation, without dropping the tab.
   assert.equal(wr.text, wr.text.split('\n')[0]);
   assert.match(wr.text, /^✅ 页面已经变了（mine\.test），等了 \d+ 秒。/);
-  assert.match(wr.text, /本次观察已结束，这不代表收到继续授权。若用户尚未在本次交接后于原对话明确说“继续”，先等待；收到后先 read_page 核对同一页面，再恢复原任务/);
+  assert.match(wr.text, /本次观察已结束，这不代表收到继续授权：要等用户在 MyChrome 点「继续」（或在对话框里选继续），再 read_page 同一页面，之后才能输入/);
   assert.equal(LEDGER.get(10).state, 'taken_over');
   assert.match((await call('list_tabs', { mine: true })).text, /tab=10 taken_over .*\n {6}→ 用户按你的请求（wait_for_user）处理过它/);
   const rp = await call('read_page', { tab: 10 });
   assert.doesNotMatch(rp.text, /别再操作/);
-  assert.match(rp.text, /（tab=10 是你这个会话开的 agent 标签，已标记为「可能已被用户接手」。用户按你的请求（wait_for_user）处理过它，这不代表收到继续授权：若用户尚未在本次交接后于原对话明确说“继续”，先等待；收到后先 read_page\(tab=10\) 核对同一页面，再恢复原任务；它不会再被自动关闭。）/);
+  assert.match(rp.text, /（tab=10 是你这个会话开的 agent 标签，已标记为「可能已被用户接手」。用户按你的请求（wait_for_user）处理过它，这不代表收到继续授权：要等用户在 MyChrome 点「继续」（或在对话框里选继续），再 read_page\(tab=10\) 核对同一页面，之后才能输入；它不会再被自动关闭。）/);
   idx.__setWaitPollForTests(3000);
   ok('after wait_for_user the takeover marks do not tell the agent to drop its tab');
 }
@@ -741,6 +742,10 @@ console.log('Codex B3: wait_for_user\'s help counts only for a real wait, and a 
   await call('list_tabs');
   const nw = await call('wait_for_user', { tab: 10 });
   assert.match(nw.text, /^现在页面上没有验证码或拦截，不需要等/);
+  // WORDING1 (batch 15): the user-only list names no payment the user asked for; an asked-for one is the agent's click.
+  assert.match(nw.text, /只能由用户来做（用你没有的账号密码登录、一次性验证码、私密字段、用户没要求的付款或确认）/);
+  assert.match(nw.text, /用户明确要求的确认、提交、购买或付款，你自己用 click 完成。$/);
+  assert.doesNotMatch(nw.text, /确认付款等/);
   assert.equal(LEDGER.get(10).helped ?? null, null);
   const t10 = chrome.windows[1].tabs.find(t => t.id === 10);
   chrome.windows[1].tabs = chrome.windows[1].tabs.filter(t => t.id !== 10);
@@ -803,7 +808,7 @@ console.log('Codex r2 B1: after a wait, a click after it ended means the user is
   idx.__setWaitPollForTests(3000);
   assert.match(wr.text, /^✅ 页面已经变了/);
   const during = await call('list_tabs', { mine: true });
-  assert.match(during.text, /tab=10 taken_over .*\n {6}→ 用户按你的请求（wait_for_user）处理过它，这不代表收到继续授权：若用户尚未在本次交接后于原对话明确说“继续”，先等待；收到后先 read_page/);
+  assert.match(during.text, /tab=10 taken_over .*\n {6}→ 用户按你的请求（wait_for_user）处理过它，这不代表收到继续授权：要等用户在 MyChrome 点「继续」（或在对话框里选继续），再 read_page/);
   await new Promise(r => setTimeout(r, 5));
   chrome.clickIdle = 0;                                  // a click after the wait: the user is using the page now
   const after = await call('list_tabs', { mine: true });

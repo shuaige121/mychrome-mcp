@@ -81,11 +81,11 @@ console.log('src/doctor.js');
 await check('a set-up Mac: all nine checks pass, required ones decide ok, the app is named, no fix texts', async () => {
   const { r, c } = await runOn({});
   assert.equal(r.ok, true);
-  assert.deepEqual(r.checks.map(x => x.id), ['macos', 'node', 'helpers', 'chrome_installed', 'chrome_running', 'automation', 'apple_events_js', 'accessibility', 'screen_recording']);
+  assert.deepEqual(r.checks.map(x => x.id), ['macos', 'node', 'helpers', 'chrome_installed', 'chrome_running', 'automation', 'apple_events_js', 'accessibility', 'screen_recording', 'headless']);
   assert.ok(r.checks.every(x => x.ok && !x.skipped && x.fix === null), JSON.stringify(r.checks.filter(x => !x.ok)));
   assert.equal(r.app, 'Terminal');
   assert.equal(c.screen_recording.required, false);
-  assert.ok(r.checks.filter(x => x.id !== 'screen_recording').every(x => x.required));
+  assert.ok(r.checks.filter(x => !['screen_recording', 'headless'].includes(x.id)).every(x => x.required));
   for (const x of r.checks) assert.match(x.detail, /\n/, `${x.id}: detail is Chinese, then English`);
 });
 
@@ -354,6 +354,27 @@ await check('--open-chrome: opens Chrome only when it is not running; never by d
   m = machine({ ps: [] });
   await runDoctorCli([], { out: sink(), probes: m.probes, self: 'x' });
   assert.ok(!m.st.calls.some(x => x[0] === 'open'), 'opened Chrome without --open-chrome');
+});
+
+await check('HLWIRE --open-chrome beside a headless Chrome only: open -n -b (a new instance; plain -b would only reopen the headless one); no headless: -b as before', async () => {
+  let m = machine({ ps: [`200 ${CHROME_ARGS} --headless=new --user-data-dir=/x/hl --remote-debugging-pipe`] });
+  await runDoctorCli(['--open-chrome'], { out: sink(), probes: m.probes, self: 'x', sleep: async () => { m.st.ps = [...m.st.ps, `100 ${CHROME_ARGS}`]; } });
+  assert.deepEqual(m.st.calls.filter(x => x[0] === 'open'), [['open', '-n', '-b', 'com.google.Chrome']]);
+  m = machine({ ps: [] });
+  await runDoctorCli(['--open-chrome'], { out: sink(), probes: m.probes, self: 'x', sleep: async () => { m.st.ps = [`100 ${CHROME_ARGS}`]; } });
+  assert.deepEqual(m.st.calls.filter(x => x[0] === 'open'), [['open', '-b', 'com.google.Chrome']]);
+});
+
+await check('HEADLESS2 headless item: not required; off → ok (the default); on with a browser → ok naming it; on without one → not ok with a fix; never starts anything', async () => {
+  const item = async h => (await runOn({}, { probes: { ...machine().probes, headless: () => h } })).c.headless;
+  let x = await item({ on: false, binary: null });
+  assert.deepEqual([x.ok, x.required, x.skipped], [true, false, false]); assert.match(x.detail, /默认/);
+  x = await item({ on: true, binary: { ok: true, bin: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', source: 'default' } });
+  assert.equal(x.ok, true); assert.match(x.detail, /Google Chrome\.app/);
+  x = await item({ on: true, binary: { ok: false, why: 'not_found', source: 'default' } });
+  assert.deepEqual([x.ok, x.required], [false, false]); assert.match(x.detail, /not_found/); assert.match(x.fix, /CHROME_BRIDGE_HEADLESS_BIN/);
+  const r = await runOn({}, { probes: { ...machine().probes, headless: () => ({ on: true, binary: { ok: false, why: 'not_found' } }) } });
+  assert.equal(r.r.ok, true, 'a missing background browser never fails the required checks');
 });
 
 await check('--ask: only then does cgevent trust get --ask-automation, and only in the first round', async () => {

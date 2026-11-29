@@ -116,7 +116,7 @@ function fakeBridge() {
           if (req.op === 'bindNativeTarget' && state.slowStatusAfterBindMs) { state.slowNextStatusMs = state.slowStatusAfterBindMs; state.slowStatusAfterBindMs = 0; }
           if (req.op === 'status' && state.slowNextStatusMs) { const ms = state.slowNextStatusMs; state.slowNextStatusMs = 0; await slow(ms); }
           if (req.op === 'inspectDialog') return { ok: true, epoch: 1, known: true, open: true, buttons: ['OK'], hasField: false,
-            identity: { dialogToken: 'dlg-1', tabId: 10, windowId: 7, chromePid: 42, cgWindow: 70 } };
+            identity: { dialogToken: 'dlg-1', tabId: 10, windowId: 7, chromePid: 42, cgWindow: 70 }, blocker: 'page_js_dialog' };   // BLOCKER1: the helper names it
           if (req.op === 'hold') {
             if (state.secureInput) return { ok: false, error: 'secure_input' };
             await state.onHold?.();
@@ -309,20 +309,23 @@ add('new', 'lock', 'the input lock is held elsewhere past the budget: not_sent a
       assertNotSent(r, name);
       const send = name === 'type_text' ? 900 : 0;
       assert.ok(r.ms >= BUDGET - RESERVE - PREPARE - send - 50, `${name}: refused at ${r.ms} ms, before its cut-off`);
-      assert.match(r.text, /排队、等用户停手或输入前的检查用掉了这次调用/);
+      assert.match(r.text, /排队或输入前的检查用掉了这次调用/);   // TAKE8: no hands-off wait in the label any more
       await nothingAfter(r, name);
       evidence.push(`lock ${name}: not_sent after ${r.ms} ms (cut-off ${BUDGET - RESERVE - PREPARE - send} ms)`);
     } finally { await releaseLockElsewhere(); }
   }
 });
 
-add('new', 'idle', 'the user never stops typing: the hands-off wait ends at the cut-off, not_sent, nothing held', async () => {
+add('new', 'idle', 'TAKE8 (was: the hands-off wait ends at the cut-off): the user never stops typing: no hands-off wait any more, so the key is pressed at once, well within the budget, after one idle reading', async () => {
   await world();
   state.busy = true;
   const r = await run('press_key', { tab: 10, key: 'tab' });
-  assertNotSent(r, 'idle');
+  assert.equal(r.isError, false, r.text);
+  assert.ok(r.ms < BUDGET - RESERVE - PREPARE, `returned after ${r.ms} ms: waited for the user`);
+  assert.equal(log.filter(e => e === 'idle').length, 1, `idle readings: ${log}`);
+  assert.ok(log.some(e => /^session key/.test(e)), `no key: ${log}`);
   await nothingAfter(r, 'idle');
-  evidence.push(`idle: not_sent after ${r.ms} ms`);
+  evidence.push(`idle: pressed after ${r.ms} ms, one idle reading`);
 });
 
 add('new', 'connection-queue', 'queued behind this connection\'s call (stuck in its activation) past the budget: not_sent within the budget; the call ahead is not stopped by its own budget', async () => {

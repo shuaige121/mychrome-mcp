@@ -30,7 +30,7 @@
   "@type": "SoftwareApplication",
   "@id": "https://shuaige121.github.io/mychrome-mcp/#mychrome",
   "name": "MyChrome",
-  "description": "MyChrome is a local MCP server with a native macOS app. It lets Codex, Claude Code and other local stdio MCP clients work in the Google Chrome you already use, with your existing tabs, signed-in accounts and real mouse and keyboard.",
+  "description": "MyChrome is a local MCP server with a native macOS app. It lets Codex, Claude Code and other local stdio MCP clients work in the Google Chrome you already use, with your existing tabs, signed-in accounts and, by default, the real mouse and keyboard.",
   "operatingSystem": "macOS 13 or later (Apple Silicon)",
   "softwareRequirements": "Google Chrome in /Applications; native arm64 Node.js 24+ recommended, 20.19+ or 22.13+ supported; Git; Xcode Command Line Tools; local stdio MCP client",
   "license": "https://github.com/shuaige121/mychrome-mcp/blob/main/LICENSE",
@@ -48,7 +48,7 @@
       "name": "What is MyChrome?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "MyChrome is a local MCP server with a native macOS app. It lets Codex, Claude Code and other local stdio MCP clients work in the Google Chrome you already use, with your existing tabs, signed-in accounts and real mouse and keyboard."
+        "text": "MyChrome is a local MCP server with a native macOS app. It lets Codex, Claude Code and other local stdio MCP clients work in the Google Chrome you already use, with your existing tabs, signed-in accounts and, by default, the real mouse and keyboard."
       }
     },
     {
@@ -120,7 +120,7 @@
       "name": "How do I continue after entering a password or verification code?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "A field that needs you can be highlighted, and the menu bar alert can take you to the waiting page. After handling the step, explicitly say “continue” in the original conversation. The assistant should reread the page before resuming the authorized task. Continuation follows the assistant’s instructions; MyChrome does not enforce a cross-client continuation gate."
+        "text": "A field that needs you can be highlighted, and the menu bar alert can take you to the waiting page. After handling the step, click Continue in MyChrome’s menu bar panel or window, or accept your AI client’s continue dialog if it shows one. Until then MyChrome refuses input on that tab; a reply in the chat alone does not count. The assistant must read the page again before it resumes the authorized task."
       }
     },
     {
@@ -165,10 +165,10 @@
     },
     {
       "@type": "Question",
-      "name": "When should I use MyChrome vs. other browser tools?",
+      "name": "How does MyChrome open web pages?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "MyChrome’s instructions route public pages to an API or web fetch first, and JavaScript pages without a login to headless Playwright first. Use MyChrome where your own Chrome, login or shared view matters. A site restriction does not authorize a bypass: stop and hand over at a CAPTCHA or bot check; stop and report access denial or rate limits."
+        "text": "MyChrome’s instructions tell your assistant to open web pages with open_tab, and MyChrome decides how each page opens. With the default settings, every page opens in your Chrome with a brief takeover. An optional background browser, off by default, can open pages that are not on MyChrome’s site list without using your screen, mouse or keyboard. A site restriction does not authorize a bypass: stop and hand over at a CAPTCHA or bot check; stop and report access denial or rate limits."
       }
     }
   ]
@@ -186,10 +186,10 @@
       <div class="wrap doc-header">
         <p class="eyebrow">FAQ</p>
         <h1>Your questions about MyChrome.</h1>
-        <p class="intro">MyChrome is a local MCP server with a native macOS app. It lets Codex, Claude Code and other local stdio MCP clients work in the Google Chrome you already use, with your existing tabs, signed-in accounts and real mouse and keyboard.</p>
+        <p class="intro">MyChrome is a local MCP server with a native macOS app. It lets Codex, Claude Code and other local stdio MCP clients work in the Google Chrome you already use, with your existing tabs, signed-in accounts and, by default, the real mouse and keyboard.</p>
       </div>
       <div class="wrap faq-layout">
-        <article class="prose"><h2 id="what-is-mychrome">What is MyChrome?</h2><p>MyChrome is a local MCP server with a native macOS app. It lets Codex, Claude Code and other local stdio MCP clients work in the Google Chrome you already use, with your existing tabs, signed-in accounts and real mouse and keyboard.</p>
+        <article class="prose"><h2 id="what-is-mychrome">What is MyChrome?</h2><p>MyChrome is a local MCP server with a native macOS app. It lets Codex, Claude Code and other local stdio MCP clients work in the Google Chrome you already use, with your existing tabs, signed-in accounts and, by default, the real mouse and keyboard.</p>
 <h2 id="logged-in-chrome">How do I let Claude Code use my logged-in Chrome on a Mac?</h2><p>Install MyChrome from source with <code>bash scripts/setup.sh</code>. Run <code>bash scripts/setup.sh --instructions</code> and use the printed Claude Code connection command. MyChrome works with your existing Google Chrome tabs and signed-in accounts. <a href="getting-started.html">Follow the source installation and permissions guide</a>.</p>
 <h2 id="which-computers-and-clients-work">Can I use MyChrome with Codex, and which Mac do I need?</h2><p>Codex and Claude Code can use the browser tools; other local stdio MCP clients can connect with the printed paths. You need an Apple Silicon Mac with macOS 13+, Google Chrome in <code>/Applications</code>, native arm64 Node.js 24+ recommended (20.19+ and 22.13+ also supported), Git and Xcode Command Line Tools. Intel Macs, Rosetta Node, Windows, Linux and other browsers are not supported. MyChrome runs on the Mac whose Chrome it controls.</p>
 <h2 id="can-it-use-my-existing-login">Do I need a Chrome extension or another browser profile?</h2><p>No Chrome extension, remote debugging port or separate browser profile is needed. MyChrome uses your existing Google Chrome and reads pages through Chrome’s “Allow JavaScript from Apple Events” setting.</p>
@@ -198,13 +198,13 @@
 <h2 id="is-the-app-in-english">Is MyChrome available in English?</h2><p>In 0.15.0, MyChrome’s windows and notifications follow your Mac’s language (English or Chinese), with a Language setting under Settings in the menu bar panel. You can also set <code>CHROME_BRIDGE_UI_LANG=en|zh</code>. Agent-facing tool text does not change.</p>
 <h2 id="does-it-work-on-every-website">Will MyChrome work on every website?</h2><p>No workflow is guaranteed. Compatibility depends on the website, account permissions and current page. Named-platform requests on this site are examples, not verified case studies.</p>
 <h2 id="captcha">Can MyChrome solve CAPTCHAs or get around an access block?</h2><p>No. At a CAPTCHA or bot check, MyChrome stops and hands over. On access denial or rate limits, the assistant should stop and report the restriction, without retrying or switching tools to get around it.</p>
-<h2 id="continue-after-handoff">How do I continue after entering a password or verification code?</h2><p>A field that needs you can be highlighted, and the menu bar alert can take you to the waiting page. After handling the step, explicitly say “continue” in the original conversation. The assistant should reread the page before resuming the authorized task. Continuation follows the assistant’s instructions; MyChrome does not enforce a cross-client continuation gate.</p>
+<h2 id="continue-after-handoff">How do I continue after entering a password or verification code?</h2><p>A field that needs you can be highlighted, and the menu bar alert can take you to the waiting page. After handling the step, click Continue in MyChrome’s menu bar panel or window, or accept your AI client’s continue dialog if it shows one. Until then MyChrome refuses input on that tab; a reply in the chat alone does not count. The assistant must read the page again before it resumes the authorized task.</p>
 <h2 id="how-do-i-stop-it">How do I stop MyChrome and get my mouse back?</h2><p>Press Esc twice within 0.8 seconds to stop the current agent and regain the mouse and keyboard. A new instruction is needed before another takeover. Stopping does not undo actions already sent. The pause control blocks further input from every connection. During takeover, ordinary physical input is intercepted; the takeover card shows the agent, task, checklist, time left and speed. Physical actions from several agents queue for one pointer and keyboard; page reads can run together.</p>
 <h2 id="personal-rhythm">Can I choose the typing speed and use my input habits?</h2><p>Choose follow-task, key-by-key or paste input, with typing, pointer and scrolling speed from 0.5× to 3×. Use paste for Chinese or other text key-by-key input cannot type. Optional personal input habit sampling is experimental: a 3-minute sample supplies timing statistics for later input; values without enough samples keep defaults. You can turn it off, resample or delete it. Only a local statistical summary is stored: no keys, typed text, screen coordinates, window or app names, or screenshots; raw events are never written to disk. It is not a behavioural clone and does not guarantee a site will accept automation.</p>
 <h2 id="what-stays-on-my-mac">Does my page content stay on my Mac?</h2><p>MyChrome runs locally, and screenshots and text recognition run on the Mac using Apple Vision. Page content returned through MCP goes to your AI client and is handled under that client’s settings. Website routine recording of local action metadata is on by default and can be turned off. Typed and selected values are not saved as replay defaults. Local records and routine metadata may reveal which sites you use; keep runtime records private.</p>
 <h2 id="what-are-website-routines">Can I replay a saved website routine?</h2><p>Saved sequences replay with fresh values on a tab you select, without model calls between steps. They stop when the page or target no longer matches. Routine completion is not proof of a business outcome.</p>
 <h2 id="is-it-free">How is MyChrome licensed, and who provides model access?</h2><p>MyChrome is open source under the <a href="https://github.com/shuaige121/mychrome-mcp/blob/main/LICENSE">MIT License</a>, installed from source and not published to npm. Your AI client provides model access under its own account; its charges or subscription may apply.</p>
-<h2 id="should-i-use-it-for-every-page">When should I use MyChrome vs. other browser tools?</h2><p>MyChrome’s instructions route public pages to an API or web fetch first, and JavaScript pages without a login to headless Playwright first. Use MyChrome where your own Chrome, login or shared view matters. A site restriction does not authorize a bypass: stop and hand over at a CAPTCHA or bot check; stop and report access denial or rate limits.</p></article>
+<h2 id="should-i-use-it-for-every-page">How does MyChrome open web pages?</h2><p>MyChrome’s instructions tell your assistant to open web pages with open_tab, and MyChrome decides how each page opens. With the default settings, every page opens in your Chrome with a brief takeover. An optional background browser, off by default, can open pages that are not on MyChrome’s site list without using your screen, mouse or keyboard. A site restriction does not authorize a bypass: stop and hand over at a CAPTCHA or bot check; stop and report access denial or rate limits.</p></article>
         <aside class="help-note">
           <h2>Ready to try it?</h2>
           <p>

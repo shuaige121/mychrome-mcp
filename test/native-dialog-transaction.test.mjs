@@ -109,7 +109,9 @@ ${['num', 'sameRect', 'bindDialog', 'answerPageDialog', 'inspectBoundDialog'].ma
 func axPageDialog(pid: pid_t) throws -> PageDialog? {
     if fixture["gone"] as? Bool == true { return nil }
     if fixture["scanError"] as? Bool == true { throw DialogFailure(code: "dialog_probe_unknown", stage: "dialog_inspect") }
-    return PageDialog(title: "test", texts: [], buttons: [("OK", dialog)], fields: [dialog], window: dialog, descriptor: ["stable"])
+    // DIALOGDIAG1: the scan's candidate facts (a floating window, its walk's counts) for a binding refusal.
+    return PageDialog(title: "test", texts: [], buttons: [("OK", dialog)], fields: [dialog], window: dialog, descriptor: ["stable"],
+                      candidate: DialogFailure.Candidate(subrole: .floating, buttons: 1, texts: 0, fields: 1, elements: 3))
 }
 var result: [String: Any] = [:], effects: [String] = [], inspections = 0
 let target: [String: Any]? = fixture["untargeted"] as? Bool == true ? nil : (fixture["target"] as? [String: Any] ?? ["chromePid": 7, "tabId": 9, "windowId": 1, "cgWindow": 11])
@@ -228,6 +230,31 @@ for (const [name, fixture, error] of [
 ]) test(`${name} refuses before writes`, () => {
   const r = run({ mode: 'binding', ...fixture });
   assert.equal(r.ok, false); assert.equal(r.error, error); assert.equal(r.inputDelivery, 'not_sent'); assert.deepEqual(r.effects, []);
+});
+
+// DIALOGDIAG1: a binding dialog_ambiguous names its kind (in the guard's order: the rect's Chrome rows, then its AX windows),
+// the counts (one candidate, AX standard windows, Chrome rows) and the candidate's closed facts (size from its verified rect).
+test('binding ambiguity kinds, counts and candidate facts come from the real binding', () => {
+  const candidate = { dialogCandSubrole: 'AXFloatingWindow', dialogCandSize: 'small', dialogCandRoles: 'b1t0f1e3' };
+  for (const [name, fixture, facts] of [
+    ['rect_no_chrome_row', { chrome: [chrome(1, 9, [0, 0, 900, 600])] }, { dialogAmbiguity: 'rect_no_chrome_row', dialogCounts: 'c1s1r1' }],
+    ['rect_many_chrome_rows', { windows: [standard(), standard(12)], chrome: [chrome(), chrome(2, 10)], cg: [...cgRows(), cg(12, [0, 0, 800, 600])] },
+      { dialogAmbiguity: 'rect_many_chrome_rows', dialogCounts: 'c1s2r2' }],
+    ['rect_shared_by_windows', { windows: [standard(), standard(12)], chrome: [chrome()], cg: [...cgRows(), cg(12, [0, 0, 800, 600])] },
+      { dialogAmbiguity: 'rect_shared_by_windows', dialogCounts: 'c1s2r1' }],
+    ['overlapping parents (bindDialog: no kind word)', { windows: [standard(), standard(12, [50, 50, 800, 600])], chrome: [chrome(), chrome(2, 10, [50, 50, 800, 600])],
+      cg: [...cgRows(), cg(12, [50, 50, 800, 600])] }, { dialogCounts: 'c1s2r2' }]]) {
+    const r = run({ mode: 'binding', ...fixture });
+    assert.equal(r.error, 'dialog_ambiguous', name); assert.equal(r.stage, 'dialog_binding'); assert.equal(r.inputDelivery, 'not_sent');
+    const got = Object.fromEntries(['dialogAmbiguity', 'dialogCounts', 'dialogCandSubrole', 'dialogCandSize', 'dialogCandRoles', 'dialogFinalReason']
+      .filter(k => Object.hasOwn(r, k)).map(k => [k, r[k]]));
+    assert.deepEqual(got, { ...facts, ...candidate }, name);
+  }
+  // Other binding refusals carry none of them.
+  for (const fixture of [{ chrome: [chrome(), chrome(2, 10, [900, 0, 800, 600])] }, { attachment: 99 }]) {
+    const r = run({ mode: 'binding', ...fixture });
+    assert.equal(['dialogAmbiguity', 'dialogCounts', 'dialogCandSubrole', 'dialogCandSize', 'dialogCandRoles'].some(k => Object.hasOwn(r, k)), false, JSON.stringify(r));
+  }
 });
 
 // Contract D (kept behaviour, no native change): a dialog in another window goes through the real binding.

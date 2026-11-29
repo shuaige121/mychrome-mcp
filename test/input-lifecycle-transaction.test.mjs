@@ -13,17 +13,18 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import os from 'node:os';
 import path from 'node:path';
 import { runInputAction, releaseKept, normalizeReturnFocus, userStopMessage, stopRestoreLine } from '../src/guard.js';
-import { BridgeError, UserInterrupted, setupHint, closeTab as nativeCloseTab } from '../src/bridge.js';
+import { BridgeError, UserInterrupted, setupHint, closeTab as nativeCloseTab, chromeWindowsOf } from '../src/bridge.js';
 import { closeVerdict, checkTakeover } from '../src/tabs.js';
 import { redactUrl } from '../src/privacy.js';
 import { RoutineError, routineMessage } from '../src/routine-runner.js';
+import * as RECEIPT from '../src/receipt.js';   // TRIM1: the refusal renderer persist / callToolInner call
 
 const source = await fs.readFile(new URL('../src/index.js', import.meta.url), 'utf8');
 const terminalLockSource = await fs.readFile(new URL('../src/lock.js', import.meta.url), 'utf8');
 function production(name, input = source) {
   const start = input.search(new RegExp(`(?:async )?function ${name}\\(`));
   assert.ok(start >= 0, name);
-  return (name === 'callToolInner' ? 'function noticeTerminalRefusal() {}\n' : '') +  input.slice(start, input.indexOf('\n}', start) + 2);
+  return (name === 'callToolInner' ? 'function noticeTerminalRefusal() {}\nasync function withCurrentPage(_name, args) { return args; }\n' : '') +  input.slice(start, input.indexOf('\n}', start) + 2);
 }
 function productionConst(name, input = source) {
   const start = input.indexOf(`const ${name} =`);
@@ -65,7 +66,7 @@ function harness(options = {}, modifiedSource = source) {
           events.push('dialog-exact'); state.afterDialogProbe?.();
           if (state.initialDialogToken !== id.token) throw fail('dialog_changed');
         } else state.initialDialogToken = id.token;
-        return { ok: true, known: true, open: state.dialog, identity: id, buttons: state.buttons, hasField: state.hasField };
+        return { ok: true, known: true, open: state.dialog, identity: id, buttons: state.buttons, hasField: state.hasField, blocker: 'page_js_dialog' };   // BLOCKER1: the helper names it
       }
       if (req.op === 'recordNativeScene') { events.push('record-scene'); state.original = { ...req.scene }; return { ok: true, epoch: 1, restoreToken: 'r'.repeat(64) }; }
       if (req.op === 'bindNativeTarget') { state.nativeTarget = req.target; return { ok: true, epoch: 1, target: req.target }; }
@@ -174,11 +175,12 @@ function harness(options = {}, modifiedSource = source) {
       return implementation(...args);
     };
   }
-  const c = vm.createContext({ ...pageEventStubs,
-    normalizeReturnFocus, releaseKept, userStopMessage, stopRestoreLine, B, BridgeError, OWNER_PID: process.pid, process: { pid: process.pid, env: state.env || {} }, Number, String, Math, Map, Set, Error, Date,
+  const c = vm.createContext({ ...pageEventStubs, RECEIPT,
+    normalizeReturnFocus, releaseKept, userStopMessage, stopRestoreLine, B, BridgeError, chromeWindowsOf, OWNER_PID: process.pid, process: { pid: process.pid, env: state.env || {} }, Number, String, Math, Map, Set, Error, Date,
     clearTimeout: no, clearInterval: no, randomUUID: () => 'fixture-token',
     CALL: { getStore: () => store }, ROUTINES: { beforeInput: async () => {}, afterInput: async () => {} },
     TAKEOVER: false, TAKEOVER_LIMITS: {}, TASK_LIMITS: {}, TASK_GAP_MS: 0,
+    PLAN_GAP_MS: 120_000, PLAN_HOLD_MAX_MS: 1_800_000,   // HOLDGAP1: TASK_NOTE's plan limits
     TASK_HOLD: null, TASK_CANCELLED: null, PLAN: null, YIELDING: null, HOLD_ENDING: 0, GUI_SERVICE: null,
     USER_POINTER: null, NATIVE_TARGETS: new Map(), SHOTS:new Map(), GEOMETRY_UNVERIFIED:new Set(), BLOCKS: new Map(), HANDOFFS: new Map(),
     LEDGER: { apply: no, live: () => [], get: () => null, mark: no },
@@ -260,10 +262,11 @@ function harness(options = {}, modifiedSource = source) {
     },
   });
   const names = ['actionReturnFocus', 'focusReturnNote', 'validateOpenTabArgs', 'openTabFocusSelection', 'dialogNote', 'inputBoundaryCheck', 'nativeMutation', 'prepareNativeTarget', 'inputAction', 'gateStopped', 'inputActionRun',
-    'withTurn', 'taskRun', 'endTaskHold', 'endTaskHoldNow', 'interruptTaskPlan', 'taskInterruptionReason', 'taskInterruptedError', 'taskCancelledError', 'timingLine', 'openTabTool', 'openTabRun', 'openAndRegister', 'answerDialogTool', 'closeTabTool', 'waitForUserTool', 'dialogPlace', 'dialogRefusal', 'dialogElsewhere', 'disarmAsk'];
-  names.push('latchTerminalTaskInterruption', 'persist','geometryTarget','geometryKey','sameGeometryBounds','invalidateGeometry','acceptGeometryResult','observeGeometryFailure','saveFittedAgentPlacement','openTabAttach');
+    'withTurn', 'taskRun', 'endTaskHold', 'endTaskHoldNow', 'interruptTaskPlan', 'taskInterruptionReason', 'taskInterruptedError', 'taskCancelledError', 'timingLine', 'openTabTool', 'openTabRun', 'openAndRegister', 'answerDialogTool', 'closeTabTool', 'waitForUserTool', 'dialogPlace', 'dialogRefusal', 'dialogElsewhere', 'disarmAsk', 'chromePromptRefusal'];
+  names.push('holdGapWords', 'latchTerminalTaskInterruption', 'persist','geometryTarget','geometryKey','sameGeometryBounds','invalidateGeometry','acceptGeometryResult','observeGeometryFailure','saveFittedAgentPlacement','openTabAttach');
   if (state.realPreparation) names.push('keepAgentAway', 'bringOnScreen', 'prepareActivate');
-  const declarations = ['taskRestoreOps', 'TASK_NOTE', 'LATE_USER_NOTE', 'RETRY_WAIT', 'RETRY_FEW', 'SECURE_WAIT_MS', 'idleForAttempt', 'AGENT_PARTIAL', 'ATTACH_HELD_MS'].map(name => productionConst(name, modifiedSource));
+  // TAKE8: persist no longer has idleForAttempt (no hands-off wait to lengthen between attempts).
+  const declarations = ['taskRestoreOps', 'TASK_NOTE', 'LATE_USER_NOTE', 'RETRY_WAIT', 'RETRY_FEW', 'SECURE_WAIT_MS', 'AGENT_PARTIAL', 'ATTACH_HELD_MS'].map(name => productionConst(name, modifiedSource));
   vm.runInContext([...declarations, ...names.map(name => production(name, modifiedSource))].join('\n'), c);
   const call = (name, args = {}) => c[name](args, { signal: state.signal });
   return { c, state, session, events, call, store };
@@ -1606,7 +1609,8 @@ for (const mode of ['origin', 'current', 'invalid']) for (const branch of ['user
     else assert.equal(typeof result, 'string');
     const text = typeof result === 'string' ? result : result.message;
     if (mode === 'origin') {
-      if (branch === 'late' || branch === 'late-error') assert.match(text, /还原之前|还原的过程中/, 'origin executes the real LATE_USER_NOTE');
+      // TAKE8: the note says what was and was not put back, never that someone took over (还原前有/还原时有键盘鼠标输入).
+      if (branch === 'late' || branch === 'late-error') assert.match(text, /还原前有|还原时有|还原之前|还原的过程中/, 'origin executes the real LATE_USER_NOTE');
     } else {
       assert.deepEqual(focusWrites(h.events.slice(before)), []); assert.doesNotMatch(text, noRestorationText);
       assert.match(text, /未请求焦点恢复|没有请求焦点恢复/);
@@ -1788,7 +1792,8 @@ await r2check('public terminal origin receipt uses uncertainty when restoration 
   const restore=h.c.B.restoreScene;h.c.B.restoreScene=async(...args)=>{await restore(...args);return {ok:false};};
   const text=await h.c.inputAction('inert origin tab 1',async(_pre,_state,ctx)=>h.c.prepareNativeTarget(1,ctx),async()=> 'done',
     {nativeOnly:false,returnFocus:focusPolicy('origin'),compact:false});
-  assert.match(text,/中断/);assert.match(text,/恢复情况未确认/);assert.doesNotMatch(text,/原场景已执行恢复/);
+  // TAKE8: the user's input at the end is said as input, not as an interruption; the uncertainty stays.
+  assert.match(text,/中断|键盘鼠标输入/);assert.match(text,/恢复情况未确认/);assert.doesNotMatch(text,/原场景已执行恢复/);
   assert.deepEqual(focusWrites(h.events.slice(h.events.indexOf('release')+1)),[]);
 });
 await r2check('valid terminal-origin-wording mutant cannot deny a completed pointer warp',async()=>{
@@ -1825,7 +1830,7 @@ async function originalErrorReceipt({via='sdk',compact=false,endVariant='aborted
   let text,reply;
   if(via==='direct'){const error=await action().catch(e=>e);assert.equal(error,original);text=error.message;}
   else{
-    Object.assign(h.c,{pauseGate:async()=>{},noteOutcome(){},RoutineError,routineMessage,setupHint,pressKeyTool:action});
+    Object.assign(h.c,{pauseGate:async()=>{},noteOutcome(){},RoutineError,routineMessage,setupHint,RECEIPT,pressKeyTool:action});
     vm.runInContext(production('goneTabNote',indexCode)+'\n'+production('callToolInner',indexCode),h.c);
     const call=()=>h.c.callToolInner('press_key',{key:'enter'},{},async facts=>{tailError=facts?.error;return '';});
     if(via==='public')reply=await call();
@@ -2136,11 +2141,11 @@ const retryReceiptVariants = [
 async function persistReceipt(name, flags, partial, indexCode = source) {
   const error = Object.assign(new BridgeError('user_interrupted', 'known interruption'), flags);
   let attempts = 0, sleeps = 0;
-  const c = vm.createContext({ BridgeError, Date, Math, Number, Set, process: { env: {} },
+  const c = vm.createContext({ BridgeError, Date, Math, Number, Set, process: { env: {} }, RECEIPT,
     RETRY: { maxMs: 1000, few: 3, pauseMs: 0 }, USER_IDLE_MAX_WAIT_MS: 1000,
     CALL: { getStore: () => ({}) }, userIdleS: () => 0, sleep: async () => { sleeps++; },
     cancelledError: () => Object.assign(Error('cancelled'), { code: 'cancelled' }) });
-  vm.runInContext(['RETRY_WAIT', 'RETRY_FEW', 'SECURE_WAIT_MS', 'idleForAttempt', 'AGENT_PARTIAL']
+  vm.runInContext(['RETRY_WAIT', 'RETRY_FEW', 'SECURE_WAIT_MS', 'AGENT_PARTIAL']
     .map(name => productionConst(name, indexCode)).join('\n') + '\n' + production('persist', indexCode), c);
   const result = await c.persist(async () => { attempts++; throw error; }).catch(e => e);
   assert.equal(result, error, 'original object'); assert.equal(result.code, 'user_interrupted');
@@ -2276,7 +2281,7 @@ function planHarness(options = {}, code = source) {
     if (next) throw next;
     return 'fixture done';
   }, { nativeOnly: false, returnFocus: focusPolicy('origin'), task: 'fixture', compact: true });
-  Object.assign(h.c, { pauseGate: async () => {}, touchTab: async () => {}, noteOutcome() {}, RoutineError, routineMessage, setupHint, pressKeyTool: act });
+  Object.assign(h.c, { pauseGate: async () => {}, touchTab: async () => {}, noteOutcome() {}, RoutineError, routineMessage, setupHint, RECEIPT, pressKeyTool: act });
   // The no-input predicate is loaded when production has it; without it the old decision runs unchanged.
   const predicate = code.includes('\nfunction failedWithoutInput(') ? [productionConst('READ_ONLY_TOOLS', code), production('failedWithoutInput', code)] : [];
   vm.runInContext([...['holdActive', 'givenBackBy'].map(name => productionConst(name, code)), ...predicate,

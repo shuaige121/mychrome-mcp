@@ -31,7 +31,7 @@
   "@type": "SoftwareApplication",
   "@id": "https://shuaige121.github.io/mychrome-mcp/#mychrome",
   "name": "MyChrome",
-  "description": "MyChrome is a local MCP server with a native macOS app. It lets Codex, Claude Code and other local stdio MCP clients work in the Google Chrome you already use, with your existing tabs, signed-in accounts and real mouse and keyboard.",
+  "description": "MyChrome is a local MCP server with a native macOS app. It lets Codex, Claude Code and other local stdio MCP clients work in the Google Chrome you already use, with your existing tabs, signed-in accounts and, by default, the real mouse and keyboard.",
   "operatingSystem": "macOS 13 or later (Apple Silicon)",
   "softwareRequirements": "Google Chrome in /Applications; native arm64 Node.js 24+ recommended, 20.19+ or 22.13+ supported; Git; Xcode Command Line Tools; local stdio MCP client",
   "license": "https://github.com/shuaige121/mychrome-mcp/blob/main/LICENSE",
@@ -55,7 +55,7 @@
           <h1>
             Keep browsing.<br><em>Bring in AI</em><br>when you need a hand.
           </h1>
-          <p class="intro">MyChrome is a local MCP server with a native macOS app. It lets Codex, Claude Code and other local stdio MCP clients work in the Google Chrome you already use, with your existing tabs, signed-in accounts and real mouse and keyboard.</p><p class="audience-note">For Mac users whose task needs their own Chrome login, existing tabs or a page shared with their assistant.</p>
+          <p class="intro">MyChrome is a local MCP server with a native macOS app. It lets Codex, Claude Code and other local stdio MCP clients work in the Google Chrome you already use, with your existing tabs, signed-in accounts and, by default, the real mouse and keyboard.</p><p class="audience-note">For Mac users whose task needs their own Chrome login, existing tabs or a page shared with their assistant.</p>
           <div class="actions">
             <a class="button primary" href="getting-started.html">Get started <span aria-hidden="true">↗</span></a><a class="text-link" href="#how-it-works">How it works <span aria-hidden="true">↓</span></a>
           </div>
@@ -83,10 +83,10 @@
           <p class="eyebrow">HOW IT WORKS</p>
           <h2 id="how-title">Same Chrome. Same task. Taking turns.</h2>
           <p>
-            Your assistant joins the page you are already on. MyChrome tells it
-            to wait for your explicit instruction after a handoff. Continuation
-            follows the assistant’s instructions; MyChrome does not enforce a
-            cross-client continuation gate.
+            Your assistant joins the page you are already on. After a handoff,
+            MyChrome refuses input on that page until you click Continue in
+            MyChrome or accept your AI client’s continue dialog; a reply in the
+            chat alone does not count.
           </p>
         </div>
         <div class="handoff-story" aria-label="Working together on the same page">
@@ -118,10 +118,10 @@
             <li>
               <span class="story-number" aria-hidden="true">04</span>
               <div>
-                <h3>Say “continue”</h3>
+                <h3>Click Continue</h3>
                 <p>
-                  The assistant rereads the page and carries on with the same
-                  task.
+                  Click Continue in MyChrome. The assistant rereads the page and
+                  carries on with the same task.
                 </p>
               </div>
             </li>
@@ -134,9 +134,9 @@
           <span>Native macOS app · Your existing Chrome · Local MCP · No extension
             or debugging port</span>
         </div>
-      </section><section class="section wrap routing-section" id="when-to-use"><div class="section-heading"><h2>When to use MyChrome vs. other browser tools</h2></div><div class="next-list"><article><h3>Public pages and APIs</h3><p>Use an API or web fetch first for public information.</p></article>
-<article><h3>JavaScript pages without a login</h3><p>Use headless Playwright first when the page does not need your signed-in session.</p></article>
-<article><h3>Your own Chrome, login or shared page</h3><p>Use MyChrome when the task needs your existing tabs, signed-in accounts or a page you and your assistant are working on together.</p></article>
+      </section><section class="section wrap routing-section" id="when-to-use"><div class="section-heading"><h2>How your assistant opens pages</h2></div><div class="next-list"><article><h3>Opening pages</h3><p>MyChrome’s instructions tell your assistant to open web pages with <code>open_tab</code>, and MyChrome decides how each page opens. With the default settings, every page opens in your Chrome with a brief takeover.</p></article>
+<article><h3>Optional background browser</h3><p>Off by default. When you turn it on, pages that are not on MyChrome’s site list can open in a separate headless copy of the Google Chrome installed on your Mac, without using your screen, mouse or keyboard and without your Chrome profile, cookies or logins. It has not been verified on real websites.</p></article>
+<article><h3>Your own Chrome, login or shared page</h3><p>When you ask your assistant to work on a page you already have open or in your own Chrome, MyChrome’s instructions direct it to that exact tab.</p></article>
 <article><h3>Sites that block automation</h3><p>Website compatibility depends on the site, account permissions and current page. At a CAPTCHA or bot check, MyChrome stops and hands over; it does not solve it. On access denial or rate limits, the assistant should stop and report.</p></article></div></section>
       <section class="section wrap habits-section" id="your-pace">
         <div class="habits-grid">
@@ -241,7 +241,7 @@
             <p class="eyebrow">YOU STAY IN CONTROL</p>
             <h2>You and AI.<br>Taking turns.</h2>
             <p>
-              The assistant uses your Mac's real pointer and keyboard, and a
+              By default, the assistant uses your Mac's real pointer and keyboard, and a
               takeover card shows the task, each step and the time left. Your
               ordinary input is held back while it works. At a CAPTCHA or bot
               check, MyChrome stops and hands the page to you; it does not try

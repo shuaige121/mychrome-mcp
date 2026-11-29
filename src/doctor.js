@@ -81,7 +81,14 @@ export function realProbes() {
     home: os.homedir(),
     exists: (p) => existsSync(p),
     run: realRun,
-    tmpScript: realTmpScript
+    tmpScript: realTmpScript,
+    // HEADLESS2: the `headless` setting and the browser binary the headless tier would start (read-only; nothing starts).
+    // Loaded on use: doctor also runs from a bare source export with only node-support.js beside it (scripts/setup.mjs,
+    // test/setup.test.mjs), where these modules (and their npm dependencies) may be missing; then the item is skipped.
+    headless: async () => {
+      const [{ findBinary }, { get }] = await Promise.all([import('./headless.js'), import('./settings.js')]);
+      return { on: get('headless') === true, binary: findBinary() };
+    }
   };
 }
 
@@ -245,6 +252,25 @@ async function checkChromeInstalled(c) {
     zhen('从 https://www.google.com/chrome/ 下载 Google Chrome，装进「应用程序」文件夹。', 'Download Google Chrome from https://www.google.com/chrome/ and put it in the Applications folder.'));
 }
 
+const HEADLESS = { zh: '后台浏览器（headless 设置）', en: 'Background browser (headless setting)' };
+/** HEADLESS2 HL5: the headless tier's browser. Not required (the user's Chrome serves every page without it); read-only. */
+async function checkHeadless(c) {
+  const T = `${HEADLESS.zh} / ${HEADLESS.en}`;
+  let h;
+  try { h = c.p.headless ? await c.p.headless() : null; } catch { h = null; }
+  if (!h) return skipped('headless', T, false, zhen('没有检查。', 'Not checked.'));
+  if (!h.on) return done('headless', T, false, true, zhen('设置关（默认）：所有网页都在你的 Chrome 里打开。', 'Off (the default): every page opens in your Chrome.'));
+  if (h.binary?.ok) {
+    return done('headless', T, false, true, zhen(`设置开：后台浏览器用 ${h.binary.bin}${h.binary.source === 'env' ? '（CHROME_BRIDGE_HEADLESS_BIN）' : ''}。`,
+      `On: the background browser is ${h.binary.bin}${h.binary.source === 'env' ? ' (CHROME_BRIDGE_HEADLESS_BIN)' : ''}.`));
+  }
+  return done('headless', T, false, false,
+    zhen(`设置开，但没找到可用的后台浏览器（${h.binary?.why ?? 'not_found'}）：这些网页会改在你的 Chrome 里打开。`,
+      `On, but no usable background browser was found (${h.binary?.why ?? 'not_found'}): those pages open in your Chrome instead.`),
+    zhen('把 Google Chrome 装进「应用程序」文件夹；或把 CHROME_BRIDGE_HEADLESS_BIN 设为一个可执行的 Chrome 绝对路径；或关掉 headless 设置。',
+      'Put Google Chrome in the Applications folder, set CHROME_BRIDGE_HEADLESS_BIN to an executable Chrome binary, or turn the headless setting off.'));
+}
+
 const RUNNING = { zh: 'Google Chrome 在运行', en: 'Google Chrome running' };
 async function checkChromeRunning(c) {
   const T = `${RUNNING.zh} / ${RUNNING.en}`;
@@ -394,7 +420,7 @@ async function checkScreenRecording(c) {
 
 /** In order: later checks read earlier results (c.results). */
 const CHECKS = [checkMac, checkNode, checkHelpers, checkChromeInstalled, checkChromeRunning, checkAutomation,
-  checkAppleEventsJS, checkAccessibility, checkScreenRecording];
+  checkAppleEventsJS, checkAccessibility, checkScreenRecording, checkHeadless];
 
 /**
  * Run every check once.
@@ -502,8 +528,13 @@ export async function runDoctorCli(argv = [], o = {}) {
   const sleep = o.sleep || ((ms) => new Promise(r => setTimeout(r, ms)));
   const self = o.self || selfCommand();
 
-  if (flag('--open-chrome') && !(await chromeProcesses(p)).some(x => !x.headless)) {
-    await p.run('/usr/bin/open', ['-b', CHROME_BUNDLE]);
+  const running = flag('--open-chrome') ? await chromeProcesses(p) : [];
+  if (flag('--open-chrome') && !running.some(x => !x.headless)) {
+    // HLWIRE: a headless Chrome (MyChrome's own background browser, or another program's) registers with LaunchServices as
+    // com.google.Chrome (BackgroundOnly); `open -b` then only "reopens" that instance and the user's Chrome never starts
+    // (verification/hlwire/lsprobe: a surrogate app shows it; -n starts a new instance). The user's Chrome uses its own
+    // profile, so a new instance beside a headless one is the user's Chrome; with no Chrome at all, -b alone as before.
+    await p.run('/usr/bin/open', running.some(x => x.headless) ? ['-n', '-b', CHROME_BUNDLE] : ['-b', CHROME_BUNDLE]);
     for (let i = 0; i < 30 && !(await chromeProcesses(p)).some(x => !x.headless); i++) await sleep(500);
     if (!json) await write(out, '已打开 Google Chrome。/ Opened Google Chrome.\n\n');
   }
